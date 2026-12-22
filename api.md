@@ -522,13 +522,14 @@ Save → `pharmacyReturnId`
 
 ## FULL ENDPOINT REFERENCE
 
-Use `{{baseUrl}}` + path below. Auth cookies required except Health and Login.
+Use `{{baseUrl}}` + path below. Auth cookies required except Health, Readiness, and Login.
 
 ### Auth
 
 | Request name | Method | Path | Body |
 |---|---|---|---|
 | Health check | `GET` | `/api/v1/health` | — |
+| Readiness check | `GET` | `/api/v1/ready` | — |
 | Login | `POST` | `/api/v1/auth/login` | `{ "email", "password" }` |
 | Refresh | `POST` | `/api/v1/auth/refresh` | empty |
 | Logout | `POST` | `/api/v1/auth/logout` | empty |
@@ -777,7 +778,7 @@ Filters (list + export): `?action=auth.login` · `?userId=...` · `?entityType=S
 
 - Permission: `audit-logs.read` (managers + system admin)
 - Export returns a `.xlsx` file (`audit-logs-YYYY-MM-DD.xlsx`), not JSON — in Postman use **Send and Download**
-- Export has no pagination: it downloads **every** matching log (up to 90-day TTL retention)
+- Export has no pagination: it downloads **every** matching log (within the configured retention period)
 - Excel columns: Log ID, User ID, Action, Entity Type, Entity ID, Metadata, Created At
 - Read-only; logs auto-delete after **90 days** (MongoDB TTL)
 
@@ -802,7 +803,9 @@ Filters (list + export): `?action=auth.login` · `?userId=...` · `?entityType=S
 | `BATCH_NOT_FROM_SUPPLIER` | Supplier return invalid | Use purchased batch |
 | `USE_PRICE_ENDPOINT` | Wrong price update path | Use `/drugs/:id/selling-price` |
 | `DISCOUNT_FORBIDDEN` | No discount permission | Remove discount or use manager |
+| `MONEY_OUT_OF_RANGE` | Calculated amount cannot be represented to two decimal places (HTTP 400) | Reduce the quantity or amount |
 | `RATE_LIMITED` | Too many requests | Wait and retry |
+| `LAST_ADMIN` | The update would remove the last active System Admin (HTTP 400) | Keep that account active with the System Admin role, or first add another active System Admin |
 
 ---
 
@@ -824,6 +827,22 @@ Build a Postman collection from this file with:
 10. Prefer the MASTER END-TO-END TEST FLOW as the primary documentation path
 
 
+## Currency amounts
+
+New selling prices, purchase unit costs, and fixed discounts accept at most two decimal places. More precision returns HTTP 400 (`VALIDATION_ERROR`); percentage discounts are rates, not currency amounts. Each purchase or sale line is rounded to the nearest cent, with exact halves rounded up. A sale's discount is calculated for the original line, then assigned across its batches so their discounts sum to the same amount. Invoice subtotals, discounts, and totals are summed in cents and returned as JSON numbers.
+
+For `GET /api/v1/reports/sales`, `grossAmount` is the matched lines before discount, `discountAmount` is the discount once, and totals `netAmount` is the amount after discount. For example, gross 0.99 and discount 0.05 give net 0.94.
+
+Historical prices and invoices are not rewritten. If an existing catalog price has more than two decimals, a new sale uses the stored price and rounds the extended line amount.
+
+## Runtime and health checks
+
+Use Node.js 22 for local runs and CI. The locked Mongoose and MongoDB driver require at least Node.js 20.19.0. Run MongoDB as a replica set for transactions. `GET /api/v1/health` checks whether the HTTP process responds; `GET /api/v1/ready` returns 200 when MongoDB responds and 503 otherwise without sharing database errors. Neither check counts toward the application API rate limit. The readiness response has `success` and `data.database.connected` set to `true` on 200 and `false` on 503.
+
+`API_RATE_LIMIT_WINDOW_MS`, `API_RATE_LIMIT_MAX`, and `EXPIRY_ALERT_DAYS` keep their `.env.example` defaults. When `days` is omitted from the near-expiry report, it uses `EXPIRY_ALERT_DAYS`.
+
+`AUDIT_LOG_RETENTION_DAYS` defaults to 90 and configures the TTL index when starting against an empty audit collection. Startup never shortens, drops, or replaces an existing TTL index. If an existing index uses a different retention, review that change separately before migrating it, because reducing retention can immediately make older records eligible for deletion. An existing collection with records and no TTL index is also left alone.
+
 ## Local integration tests
 
 `npm test` runs the standard tests. To include the workflow tests, use a disposable local MongoDB replica set and set `PHARMACY_TEST_MONGO_URI` to its loopback URI, without a database name. For example:
@@ -833,3 +852,7 @@ PHARMACY_TEST_MONGO_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' npm test
 ```
 
 Repeat with `NODE_ENV=production` to check the production-mode application against the same kind of disposable database. The integration suite creates and drops a new test database for each run. This variable is for tests only; the deployed service does not read it.
+
+The CI workflow runs these tests with Node.js 22 and a disposable MongoDB replica set in both `development` and `production`. It does not connect to a deployment.
+
+Document numbers use database sequences per prefix. Their existing format is unchanged, and first use starts above the largest stored numeric suffix for that prefix. When deploying, stop instances that still use the old count-based numbering before starting new writers. Do not delete or reset the `documentSequences` collection during routine cleanup.

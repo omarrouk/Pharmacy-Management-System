@@ -5,11 +5,13 @@ import {
   MOVEMENT_DIRECTIONS,
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessPharmacy } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
 import * as salesInvoiceRepository from "../../salesInvoice/repositories/salesInvoice.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { CustomerReturn } from "../models/customerReturn.model.js";
 import * as customerReturnRepository from "../repositories/customerReturn.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -26,20 +28,12 @@ export const buildCustomerReturnScopeFilter = (actor) => {
   return { pharmacyId: { $in: actor.pharmacyIds } };
 };
 
-const generateReturnNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `CRET-${date}-`;
-  const count = await customerReturnRepository.countCustomerReturnsWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
-};
-
 const getInvoiceLineMap = (invoice) => {
   const map = new Map();
 
   for (const item of invoice.items) {
     const key = `${String(item.drugId)}:${String(item.batchId)}`;
-    map.set(key, item.quantity);
+    map.set(key, (map.get(key) ?? 0) + item.quantity);
   }
 
   return map;
@@ -58,6 +52,8 @@ const getReturnedMap = async (salesInvoiceId, session) => {
 };
 
 export const createCustomerReturn = async (actor, payload) => {
+  const prefix = dailyDocumentPrefix("CRET");
+  await initializeDocumentSequence(CustomerReturn, "returnNumber", prefix);
   const session = await mongoose.startSession();
 
   try {
@@ -123,7 +119,7 @@ export const createCustomerReturn = async (actor, payload) => {
         }
       }
 
-      const returnNumber = await generateReturnNumber();
+      const returnNumber = await nextDocumentNumber(prefix, 4, session);
       const reference = `customerReturn:${returnNumber}`;
 
       for (const item of payload.items) {

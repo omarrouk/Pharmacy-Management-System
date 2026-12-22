@@ -25,8 +25,3 @@ export const listSalesInvoices = ({
 
 export const countSalesInvoices = (filter = {}) =>
   SalesInvoice.countDocuments(filter);
-
-export const countSalesInvoicesWithPrefix = (prefix) =>
-  SalesInvoice.countDocuments({
-    invoiceNumber: { $regex: `^${prefix}` },
-  });

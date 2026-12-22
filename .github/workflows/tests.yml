@@ -1,0 +1,45 @@
+name: Pharmacy tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [development, production]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --include=dev
+      - name: Start isolated MongoDB replica set
+        run: |
+          docker run --detach --name pharmacy-mongo --publish 127.0.0.1:27017:27017 \
+            mongo:8.0 --replSet ci --bind_ip_all
+          ready() { docker exec pharmacy-mongo mongosh --quiet --eval "$1"; }
+          for attempt in {1..45}; do
+            if ready 'quit(db.adminCommand({ping:1}).ok ? 0 : 1)'; then break; fi
+            sleep 1
+          done
+          ready 'rs.initiate({_id:"ci",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for attempt in {1..45}; do
+            if ready 'quit(db.hello().isWritablePrimary ? 0 : 1)'; then exit 0; fi
+            sleep 1
+          done
+          docker logs pharmacy-mongo
+          exit 1
+      - name: Run unit and replica-set integration tests
+        run: npm test
+        env:
+          NODE_ENV: ${{ matrix.mode }}
+          PHARMACY_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=ci

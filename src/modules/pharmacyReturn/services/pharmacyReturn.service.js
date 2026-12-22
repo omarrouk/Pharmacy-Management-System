@@ -6,6 +6,7 @@ import {
   MOVEMENT_DIRECTIONS,
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { combineTransferItems, planTransferReceipt } from "../../../utils/transferReceipt.js";
 import { canAccessPharmacy, canAccessWarehouse } from "../../../utils/scope.js";
@@ -14,6 +15,7 @@ import * as drugRepository from "../../drug/repositories/drug.repository.js";
 import * as pharmacyRepository from "../../pharmacy/repositories/pharmacy.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
 import * as stockMovementRepository from "../../stockMovement/repositories/stockMovement.repository.js";
+import { PharmacyReturn } from "../models/pharmacyReturn.model.js";
 import * as pharmacyReturnRepository from "../repositories/pharmacyReturn.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -59,14 +61,6 @@ const getPharmacyReturnOrThrow = async (id, session) => {
   }
 
   return pharmacyReturn;
-};
-
-const generateReturnNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `PRET-${date}-`;
-  const count = await pharmacyReturnRepository.countPharmacyReturnsWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
 };
 
 const assertBatchForDrug = async (drugId, batchId) => {
@@ -132,18 +126,29 @@ export const createPharmacyReturn = async (actor, payload) => {
     );
   }
 
-  const returnNumber = await generateReturnNumber();
-  const pharmacyReturn = await pharmacyReturnRepository.createPharmacyReturn({
-    returnNumber,
-    pharmacyId: payload.pharmacyId,
-    warehouseId,
-    status: PHARMACY_RETURN_STATUSES.PREPARED,
-    reason: payload.reason,
-    items: combineTransferItems(payload.items),
-    createdBy: actor._id,
-  });
+  const prefix = dailyDocumentPrefix("PRET");
+  await initializeDocumentSequence(PharmacyReturn, "returnNumber", prefix);
+  const session = await mongoose.startSession();
 
-  return toPublic(pharmacyReturn);
+  try {
+    let pharmacyReturn;
+    await session.withTransaction(async () => {
+      const returnNumber = await nextDocumentNumber(prefix, 4, session);
+      pharmacyReturn = await pharmacyReturnRepository.createPharmacyReturn({
+        returnNumber,
+        pharmacyId: payload.pharmacyId,
+        warehouseId,
+        status: PHARMACY_RETURN_STATUSES.PREPARED,
+        reason: payload.reason,
+        items: combineTransferItems(payload.items),
+        createdBy: actor._id,
+      }, session);
+    });
+
+    return toPublic(pharmacyReturn);
+  } finally {
+    await session.endSession();
+  }
 };
 
 export const listPharmacyReturns = async (

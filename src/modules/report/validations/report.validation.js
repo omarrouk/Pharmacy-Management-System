@@ -88,7 +88,7 @@ export const expiryReportQuerySchema = Joi.object({
   locationType: baseFilters.locationType,
   locationId: baseFilters.locationId,
   drugId: baseFilters.drugId,
-  days: Joi.number().integer().min(1).max(365).default(30),
+  days: Joi.number().integer().min(1).max(365),
 }).custom((value, helpers) => {
   const hasType = Boolean(value.locationType);
   const hasId = Boolean(value.locationId);

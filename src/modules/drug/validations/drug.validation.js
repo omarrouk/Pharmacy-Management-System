@@ -1,4 +1,5 @@
 import Joi from "joi";
+import { moneyAmountSchema } from "../../../utils/moneyValidation.js";
 
 const objectId = Joi.string().hex().length(24);
 
@@ -10,7 +11,7 @@ export const createDrugSchema = Joi.object({
   dosageForm: Joi.string().trim().min(2).max(50).required(),
   concentration: Joi.string().trim().min(1).max(50).required(),
   barcode: Joi.string().trim().min(3).max(50).required(),
-  sellingPrice: Joi.number().min(0).required(),
+  sellingPrice: moneyAmountSchema.required(),
   minimumStockThreshold: Joi.number().min(0).default(0),
 });
 

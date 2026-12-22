@@ -1,4 +1,5 @@
 import Joi from "joi";
+import { moneyAmountSchema } from "../../../utils/moneyValidation.js";
 import { PURCHASE_REQUEST_STATUS_VALUES } from "../../../constants/purchaseRequest.js";
 
 const objectId = Joi.string().hex().length(24);
@@ -6,13 +7,13 @@ const objectId = Joi.string().hex().length(24);
 const requestItemSchema = Joi.object({
   drugId: objectId.required(),
   requestedQuantity: Joi.number().integer().min(1).required(),
-  unitCost: Joi.number().min(0),
+  unitCost: moneyAmountSchema,
 });
 
 const approvalItemSchema = Joi.object({
   drugId: objectId.required(),
   approvedQuantity: Joi.number().integer().min(0).required(),
-  unitCost: Joi.number().min(0).required(),
+  unitCost: moneyAmountSchema.required(),
   itemReason: Joi.string().trim().max(500).allow("").default(""),
 });
 

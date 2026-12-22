@@ -14,6 +14,7 @@ import * as shipmentRepository from "../repositories/shipment.repository.js";
 import { recordAuditLog } from "../../auditLog/services/auditLogRecorder.service.js";
 import { AUDIT_ACTIONS } from "../../../constants/audit.js";
 import { notifyShipmentUpdate } from "../../notification/services/notification.service.js";
+import { flushSmsAfterCommit } from "../../notification/services/notification.service.js";
 import { checkLowStockAtLocation } from "../../notification/services/alert.service.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -233,7 +234,10 @@ export const sendShipment = async (actor, id) => {
   try {
     let updated;
 
+    const pendingSms = [];
+
     await session.withTransaction(async () => {
+      pendingSms.length = 0;
       const shipment = await getShipmentOrThrow(id, session);
 
       if (!canAccessLocation(actor, shipment.sourceType, String(shipment.sourceId))) {
@@ -284,31 +288,34 @@ export const sendShipment = async (actor, id) => {
       if (!updated) {
         throw new AppError("The record is no longer prepared.", 409, "INVALID_STATUS");
       }
+
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.SHIPMENT_SEND,
+        entityType: "Shipment",
+        entityId: String(id),
+        locations: [
+          { type: updated.sourceType, id: updated.sourceId },
+          { type: updated.destinationType, id: updated.destinationId },
+        ],
+      }, session);
+
+      await notifyShipmentUpdate({
+        shipment: updated,
+        title: "Shipment sent",
+        message: `Shipment ${id} was sent.`,
+      }, session);
+
+      for (const item of updated.items) {
+        await checkLowStockAtLocation(
+          updated.sourceType,
+          String(updated.sourceId),
+          String(item.drugId),
+          { session, pendingSms },
+        );
+      }
     });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.SHIPMENT_SEND,
-      entityType: "Shipment",
-      entityId: String(id),
-      locations: [
-        { type: updated.sourceType, id: updated.sourceId },
-        { type: updated.destinationType, id: updated.destinationId },
-      ],
-    });
-
-    await notifyShipmentUpdate({
-      shipment: updated,
-      title: "Shipment sent",
-      message: `Shipment ${id} was sent.`,
-    });
-
-    for (const item of updated.items) {
-      await checkLowStockAtLocation(
-        updated.sourceType,
-        String(updated.sourceId),
-        String(item.drugId),
-      );
-    }
+    await flushSmsAfterCommit(pendingSms);
 
     return toPublic(updated);
   } finally {
@@ -396,22 +403,22 @@ export const receiveShipment = async (actor, id, payload) => {
       if (!updated) {
         throw new AppError("The record is no longer available for receipt.", 409, "INVALID_STATUS");
       }
-    });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.SHIPMENT_RECEIVE,
-      entityType: "Shipment",
-      entityId: String(id),
-      locations: [
-        { type: updated.sourceType, id: updated.sourceId },
-        { type: updated.destinationType, id: updated.destinationId },
-      ],
-    });
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.SHIPMENT_RECEIVE,
+        entityType: "Shipment",
+        entityId: String(id),
+        locations: [
+          { type: updated.sourceType, id: updated.sourceId },
+          { type: updated.destinationType, id: updated.destinationId },
+        ],
+      }, session);
 
-    await notifyShipmentUpdate({
-      shipment: updated,
-      title: "Shipment received",
-      message: `Shipment ${id} was received.`,
+      await notifyShipmentUpdate({
+        shipment: updated,
+        title: "Shipment received",
+        message: `Shipment ${id} was received.`,
+      }, session);
     });
 
     return toPublic(updated);

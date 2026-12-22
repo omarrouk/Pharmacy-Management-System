@@ -7,6 +7,8 @@ import {
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
 import { PERMISSIONS } from "../../../constants/permissions.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
+import { allocateLineCents, lineTotalCents, moneyFromCents, percentageOfCents } from "../../../utils/money.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessPharmacy } from "../../../utils/scope.js";
 import { hasPermission } from "../../../constants/permissions.js";
@@ -16,9 +18,11 @@ import * as inventoryRepository from "../../inventory/repositories/inventory.rep
 import { assertActivePaymentMethod } from "../../paymentMethod/services/paymentMethod.service.js";
 import * as pharmacyRepository from "../../pharmacy/repositories/pharmacy.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { SalesInvoice } from "../models/salesInvoice.model.js";
 import * as salesInvoiceRepository from "../repositories/salesInvoice.repository.js";
 import { recordAuditLog } from "../../auditLog/services/auditLogRecorder.service.js";
 import { AUDIT_ACTIONS } from "../../../constants/audit.js";
+import { flushSmsAfterCommit } from "../../notification/services/notification.service.js";
 import { checkLowStockAtLocation } from "../../notification/services/alert.service.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -35,27 +39,14 @@ export const buildSalesInvoiceScopeFilter = (actor) => {
   return { pharmacyId: { $in: actor.pharmacyIds } };
 };
 
-const roundMoney = (value) => Math.round(value * 100) / 100;
-
 const computeLineAmounts = (quantity, unitPrice, discountType, discountValue) => {
-  const gross = roundMoney(quantity * unitPrice);
-  let discountAmount = 0;
+  const gross = lineTotalCents(quantity, unitPrice);
+  if (!discountType || discountValue <= 0) return { gross, discount: 0n };
 
-  if (discountType && discountValue > 0) {
-    if (discountType === DISCOUNT_TYPES.PERCENTAGE) {
-      discountAmount = roundMoney(gross * (discountValue / 100));
-    } else {
-      discountAmount = roundMoney(discountValue);
-    }
-
-    discountAmount = Math.min(discountAmount, gross);
-  }
-
-  return {
-    gross,
-    discountAmount,
-    lineTotal: roundMoney(gross - discountAmount),
-  };
+  const discount = discountType === DISCOUNT_TYPES.PERCENTAGE
+    ? percentageOfCents(gross, discountValue)
+    : lineTotalCents(1, discountValue);
+  return { gross, discount: discount > gross ? gross : discount };
 };
 
 const assertDiscountPermission = (actor, discountType, discountValue) => {
@@ -111,14 +102,6 @@ const allocateFefo = async (pharmacyId, drugId, quantity) => {
   return allocations;
 };
 
-const generateInvoiceNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `SALE-${date}-`;
-  const count = await salesInvoiceRepository.countSalesInvoicesWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
-};
-
 const resolveLineAllocations = async (pharmacyId, item) => {
   if (item.batchId) {
     return allocateFromBatch(pharmacyId, item.drugId, item.batchId, item.quantity);
@@ -141,6 +124,8 @@ export const createSalesInvoice = async (actor, payload) => {
   await assertActivePaymentMethod(payload.paymentMethodId);
 
   const resolvedLines = [];
+  let grossCents = 0n;
+  let discountCents = 0n;
 
   for (const item of payload.items) {
     assertDiscountPermission(actor, item.discountType, item.discountValue ?? 0);
@@ -159,12 +144,12 @@ export const createSalesInvoice = async (actor, payload) => {
       item.discountValue ?? 0,
     );
 
-    for (const allocation of allocations) {
-      const portion = allocation.quantity / item.quantity;
-      const gross = roundMoney(allocation.quantity * drug.sellingPrice);
-      const discountAmount = roundMoney(itemAmounts.discountAmount * portion);
-      const lineTotal = roundMoney(gross - discountAmount);
+    const batchAmounts = allocateLineCents({ ...itemAmounts, quantity: item.quantity, allocations });
+    grossCents += itemAmounts.gross;
+    discountCents += itemAmounts.discount;
 
+    for (const [i, allocation] of allocations.entries()) {
+      const { gross, discount } = batchAmounts[i];
       resolvedLines.push({
         drugId: drug._id,
         batchId: allocation.batchId,
@@ -172,30 +157,28 @@ export const createSalesInvoice = async (actor, payload) => {
         unitPrice: drug.sellingPrice,
         discountType: item.discountType ?? null,
         discountValue: item.discountValue ?? 0,
-        discountAmount,
-        lineTotal,
-        gross,
+        discountAmount: moneyFromCents(discount),
+        lineTotal: moneyFromCents(gross - discount),
       });
     }
   }
 
-  const subtotal = roundMoney(
-    resolvedLines.reduce((sum, line) => sum + line.gross, 0),
-  );
-  const discountTotal = roundMoney(
-    resolvedLines.reduce((sum, line) => sum + line.discountAmount, 0),
-  );
-  const totalAmount = roundMoney(
-    resolvedLines.reduce((sum, line) => sum + line.lineTotal, 0),
-  );
+  const subtotal = moneyFromCents(grossCents);
+  const discountTotal = moneyFromCents(discountCents);
+  const totalAmount = moneyFromCents(grossCents - discountCents);
 
+  const prefix = dailyDocumentPrefix("SALE");
+  await initializeDocumentSequence(SalesInvoice, "invoiceNumber", prefix);
   const session = await mongoose.startSession();
 
   try {
     let invoice;
 
+    const pendingSms = [];
+
     await session.withTransaction(async () => {
-      const invoiceNumber = await generateInvoiceNumber();
+      pendingSms.length = 0;
+      const invoiceNumber = await nextDocumentNumber(prefix, 4, session);
 
       for (const line of resolvedLines) {
         await applyStockMovement(
@@ -220,7 +203,7 @@ export const createSalesInvoice = async (actor, payload) => {
           pharmacyId: payload.pharmacyId,
           paymentMethodId: payload.paymentMethodId,
           customer: payload.customer ?? {},
-          items: resolvedLines.map(({ gross: _gross, ...item }) => item),
+          items: resolvedLines,
           subtotal,
           discountTotal,
           totalAmount,
@@ -228,25 +211,28 @@ export const createSalesInvoice = async (actor, payload) => {
         },
         session,
       );
+
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.SALES_INVOICE_CREATE,
+        entityType: "SalesInvoice",
+        entityId: String(invoice._id),
+        locations: [{ type: LOCATION_TYPES.PHARMACY, id: invoice.pharmacyId }],
+        metadata: { invoiceNumber: invoice.invoiceNumber },
+      }, session);
+
+      const drugIds = [...new Set(resolvedLines.map((line) => String(line.drugId)))];
+
+      for (const drugId of drugIds) {
+        await checkLowStockAtLocation(
+          LOCATION_TYPES.PHARMACY,
+          String(payload.pharmacyId),
+          drugId,
+          { session, pendingSms },
+        );
+      }
     });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.SALES_INVOICE_CREATE,
-      entityType: "SalesInvoice",
-      entityId: String(invoice._id),
-      locations: [{ type: LOCATION_TYPES.PHARMACY, id: invoice.pharmacyId }],
-      metadata: { invoiceNumber: invoice.invoiceNumber },
-    });
-
-    const drugIds = [...new Set(resolvedLines.map((line) => String(line.drugId)))];
-
-    for (const drugId of drugIds) {
-      await checkLowStockAtLocation(
-        LOCATION_TYPES.PHARMACY,
-        String(payload.pharmacyId),
-        drugId,
-      );
-    }
+    await flushSmsAfterCommit(pendingSms);
 
     return toPublic(invoice);
   } finally {

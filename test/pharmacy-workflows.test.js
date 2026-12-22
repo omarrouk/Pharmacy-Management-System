@@ -8,7 +8,13 @@ import { createApp } from "../src/app.js";
 import { AUDIT_ACTIONS } from "../src/constants/audit.js";
 import { ROLES } from "../src/constants/roles.js";
 import { AuditLog } from "../src/modules/auditLog/models/auditLog.model.js";
+import { Drug } from "../src/modules/drug/models/drug.model.js";
+import { Notification } from "../src/modules/notification/models/notification.model.js";
+import { PurchaseOrder } from "../src/modules/purchaseOrder/models/purchaseOrder.model.js";
+import { SalesInvoice } from "../src/modules/salesInvoice/models/salesInvoice.model.js";
+import { ensureAuditLogRetention } from "../src/modules/auditLog/services/auditLogRetention.service.js";
 import { User } from "../src/modules/user/models/user.model.js";
+import { logger } from "../src/utils/logger.js";
 import { hashPassword } from "../src/utils/password.js";
 
 const testUri = process.env.PHARMACY_TEST_MONGO_URI;
@@ -35,6 +41,7 @@ test("pharmacy workflows on an isolated MongoDB replica set", {
   await mongoose.connect(`mongodb://127.0.0.1:${uri.port || "27017"}/?${params}`, {
     dbName,
     directConnection: true,
+    maxPoolSize: 8,
     serverSelectionTimeoutMS: 5000,
   });
 
@@ -83,6 +90,21 @@ test("pharmacy workflows on an isolated MongoDB replica set", {
     cookies = result.cookies.map((row) => row.split(";")[0]).join("; ");
     return { id: String(user._id), request };
   };
+
+  await t.test("readiness succeeds with the replica set and checks do not throttle each other", async () => {
+    for (const path of ["/health", "/ready"]) {
+      const response = await fetch(base + path);
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).data.database.connected, true);
+    }
+  });
+
+  await t.test("fresh TTL respects configuration and an existing index is never shortened", async () => {
+    await ensureAuditLogRetention(17 * 86400);
+    await ensureAuditLogRetention(2 * 86400);
+    const ttl = (await AuditLog.collection.indexes()).find((index) => index.key.createdAt === 1);
+    assert.equal(ttl.expireAfterSeconds, 17 * 86400);
+  });
 
   const admin = await session(ROLES.SYSTEM_ADMIN, "admin");
   const post = (path, body) => admin.request("POST", path, body);
@@ -133,7 +155,14 @@ test("pharmacy workflows on an isolated MongoDB replica set", {
     items: [{ ...at, receivedQuantity: quantity }],
   });
 
-  ok(await receipt((await order(400)).id, "SEED-400", 400));
+  const initialOrder = await order(400);
+  await t.test("concurrent first use continues from the highest existing PO suffix, not the count", async () => {
+    await PurchaseOrder.updateOne({ _id: initialOrder.id }, { orderNumber: "PO-999999" });
+    await mongoose.connection.db.collection("documentSequences").deleteOne({ _id: "PO-" });
+    const orders = await Promise.all([order(1), order(1), order(1)]);
+    assert.deepEqual(orders.map(({ orderNumber }) => orderNumber).sort(), ["PO-1000000", "PO-1000001", "PO-1000002"]);
+  });
+  ok(await receipt(initialOrder.id, "SEED-400", 400));
   const dailyShipment = ok(await prepare((await supply(100)).id, 100));
   ok(await post(`/shipments/${dailyShipment.id}/send`), 200);
 
@@ -270,16 +299,114 @@ test("pharmacy workflows on an isolated MongoDB replica set", {
     assert.equal(await stock("warehouse", warehouse.id) + await stock("warehouse", otherWarehouse.id), before + 25);
   });
 
-  await t.test("different customer return records cannot exceed the same sales line", async () => {
-    const invoice = await create("/sales-invoices", {
-      pharmacyId: pharmacy.id, paymentMethodId: payment.id, items: [{ ...at, quantity: 4 }],
+  await t.test("repeated invoice lines can be returned, and concurrent returns share the summed cap", async () => {
+    const newInvoice = () => create("/sales-invoices", {
+      pharmacyId: pharmacy.id, paymentMethodId: payment.id,
+      items: [{ ...at, quantity: 2 }, { ...at, quantity: 3 }],
     });
+    const invoice = await newInvoice();
+    assert.deepEqual(invoice.items.map(({ quantity }) => quantity), [2, 3]);
     const before = await stock("pharmacy", pharmacy.id);
-    const body = { salesInvoiceId: invoice.id, items: [{ ...at, quantity: 4 }] };
+    ok(await post("/customer-returns", { salesInvoiceId: invoice.id, items: [{ ...at, quantity: 5 }] }));
+    assert.equal(await stock("pharmacy", pharmacy.id), before + 5);
+
+    const other = await newInvoice();
+    const body = { salesInvoiceId: other.id, items: [{ ...at, quantity: 4 }] };
     assert.deepEqual(statuses(await Promise.all([
       post("/customer-returns", body), post("/customer-returns", body),
     ])), [201, 409]);
-    assert.equal(await stock("pharmacy", pharmacy.id), before + 4);
+    ok(await post("/customer-returns", { salesInvoiceId: other.id, items: [{ ...at, quantity: 1 }] }));
+    assert.equal(await stock("pharmacy", pharmacy.id), before + 5);
+  });
+
+  await t.test("audit-log failure rolls back invoice, inventory and allocated sequence", async (t) => {
+    const before = await stock("pharmacy", pharmacy.id);
+    const invoices = await SalesInvoice.countDocuments();
+    const counters = mongoose.connection.db.collection("documentSequences");
+    const counter = await counters.findOne({ _id: /^SALE-/ });
+    const createAudit = AuditLog.create.bind(AuditLog);
+    const mock = t.mock.method(AuditLog, "create", async (...args) => {
+      const result = await createAudit(...args);
+      const data = [args[0]].flat()[0];
+      if (data.action === AUDIT_ACTIONS.SALES_INVOICE_CREATE) throw new Error("Test audit write failure");
+      return result;
+    });
+    const sale = { pharmacyId: pharmacy.id, paymentMethodId: payment.id, items: [{ ...at, quantity: 1 }] };
+    const auditBefore = await AuditLog.countDocuments({ action: AUDIT_ACTIONS.SALES_INVOICE_CREATE });
+    try {
+      assert.equal((await post("/sales-invoices", sale)).status, 500);
+    } finally {
+      mock.mock.restore();
+    }
+    assert.equal(await stock("pharmacy", pharmacy.id), before);
+    assert.equal(await SalesInvoice.countDocuments(), invoices);
+    assert.equal(await AuditLog.countDocuments({ action: AUDIT_ACTIONS.SALES_INVOICE_CREATE }), auditBefore);
+    assert.equal((await counters.findOne({ _id: counter._id })).value, counter.value);
+    assert.equal((await create("/sales-invoices", sale)).invoiceNumber,
+      `${counter._id}${String(counter.value + 1).padStart(4, "0")}`);
+  });
+
+  await t.test("notification failure rolls back approval, audit and the notification itself", async (t) => {
+    const req = await create("/supply-requests/pharmacy", {
+      pharmacyId: pharmacy.id, items: [{ drugId: drug.id, requestedQuantity: 1 }],
+    });
+    const filter = { "metadata.supplyRequestId": req.id };
+    const createNotification = Notification.create.bind(Notification);
+    const mock = t.mock.method(Notification, "create", async (...args) => {
+      await createNotification(...args);
+      throw new Error("Test notification write failure");
+    });
+    const approve = () => post(`/supply-requests/${req.id}/approve`, {
+      items: [{ drugId: drug.id, approvedQuantity: 1 }],
+    });
+    try {
+      assert.equal((await approve()).status, 500);
+    } finally {
+      mock.mock.restore();
+    }
+    assert.equal((await get(`/supply-requests/${req.id}`)).status, "PENDING_APPROVAL");
+    assert.equal(await AuditLog.countDocuments({ entityId: req.id }), 0);
+    assert.equal(await Notification.countDocuments(filter), 0);
+    ok(await approve(), 200);
+    assert.equal(await AuditLog.countDocuments({ entityId: req.id }), 1);
+    assert.ok(await Notification.countDocuments(filter) > 0);
+  });
+
+  await t.test("low-stock rows see new stock and mock SMS only runs after commit", async (t) => {
+    const initial = await stock("pharmacy", pharmacy.id);
+    await Drug.updateOne({ _id: drug.id }, { minimumStockThreshold: initial - 1 });
+    t.after(() => Drug.updateOne({ _id: drug.id }, { minimumStockThreshold: 0 }));
+    const filter = { type: "LOW_STOCK", "metadata.drugId": drug.id, "metadata.locationId": pharmacy.id };
+    const createRow = Notification.create.bind(Notification);
+    const mockRow = t.mock.method(Notification, "create", async (...args) => {
+      const row = await createRow(...args);
+      if ([args[0]].flat()[0].channel === "SMS") throw new Error("Test SMS record failure");
+      return row;
+    });
+    const sms = [];
+    const info = logger.info;
+    t.mock.method(logger, "info", (message, data) => {
+      if (message === "SMS notification (console provider)") sms.push(data);
+      else info(message, data);
+    });
+    const sale = () => post("/sales-invoices", {
+      pharmacyId: pharmacy.id, paymentMethodId: payment.id, items: [{ ...at, quantity: 1 }],
+    });
+    try {
+      assert.equal((await sale()).status, 500);
+    } finally {
+      mockRow.mock.restore();
+    }
+    assert.equal(await stock("pharmacy", pharmacy.id), initial);
+    assert.equal(await Notification.countDocuments(filter), 0);
+    assert.equal(sms.length, 0);
+
+    assert.deepEqual(statuses(await Promise.all([sale(), sale()])), [201, 201]);
+    assert.equal(await stock("pharmacy", pharmacy.id), initial - 2);
+    const adminAlerts = await Notification.find({ ...filter, userId: admin.id });
+    assert.deepEqual(adminAlerts.map(({ channel }) => channel).sort(), ["IN_APP", "SMS"]);
+    assert.ok(adminAlerts.every(({ metadata }) => metadata.currentQty === initial - 1));
+    assert.equal(sms.filter(({ to }) => to === "admin@example.com").length, 1);
   });
 
   await t.test("approval and cancellation cannot both change a pending request", async () => {
@@ -301,5 +428,143 @@ test("pharmacy workflows on an isolated MongoDB replica set", {
       }),
       post(`/purchase-requests/${created.request.id}/cancel`),
     ])), [200, 409]);
+  });
+
+  await t.test("two decimals for new prices, exact purchase lines and a conserved FEFO sale discount", async (t) => {
+    const product = {
+      name: "Money Test", categoryId: catalog.id, manufacturerId: manufacturer.id,
+      activeIngredientIds: [ingredient.id], dosageForm: "Tablet", concentration: "250mg", barcode: "MONEY001",
+    };
+    const invalidMoney = (result) => {
+      assert.equal(result.status, 400);
+      assert.equal(result.body.data.code, "VALIDATION_ERROR");
+      assert.match(JSON.stringify(result.body), /two decimal places/);
+    };
+    invalidMoney(await post("/drugs", { ...product, sellingPrice: 0.335 }));
+    const moneyDrug = await create("/drugs", { ...product, sellingPrice: 0.33 });
+    invalidMoney(await admin.request("PATCH", `/drugs/${moneyDrug.id}/selling-price`, { sellingPrice: 0.335 }));
+    const requestBody = {
+      warehouseId: warehouse.id, supplierId: supplier.id,
+      items: [{ drugId: moneyDrug.id, requestedQuantity: 9 }],
+    };
+    invalidMoney(await post("/purchase-requests", { ...requestBody,
+      items: [{ ...requestBody.items[0], unitCost: 0.101 }],
+    }));
+    const pending = (await create("/purchase-requests", requestBody)).request;
+    const approvePath = `/purchase-requests/${pending.id}/approve`;
+    const approve = (unitCost) => post(approvePath, {
+      items: [{ drugId: moneyDrug.id, approvedQuantity: 9, unitCost }],
+    });
+    invalidMoney(await approve(0.101));
+    const po = ok(await approve(0.10), 200).purchaseOrder;
+    const incoming = [1, 1, 7].map((quantity, i) => ({
+      drugId: moneyDrug.id, quantity, unitCost: 0.10,
+      batchNumber: `MONEY-0${i + 1}`, expiryDate: `2030-0${i + 1}-01`,
+    }));
+    const receiptPayload = { purchaseOrderId: po.id, invoiceNumber: "MONEY-RECEIPT", items: incoming };
+    invalidMoney(await post("/purchase-receipts", { ...receiptPayload,
+      items: [{ ...incoming[0], unitCost: 0.101 }],
+    }));
+    const overflowReceipt = await post("/purchase-receipts", {
+      ...receiptPayload, items: [{ ...incoming[2], unitCost: 90_000_000_000_000 }],
+    });
+    assert.equal(overflowReceipt.status, 400);
+    assert.equal(overflowReceipt.body.data.code, "MONEY_OUT_OF_RANGE");
+    const result = await create("/purchase-receipts", receiptPayload);
+    for (const row of [result.receipt, result.invoice]) {
+      assert.equal(row.totalAmount, 0.9);
+      assert.deepEqual(row.items.map(({ lineTotal }) => lineTotal), [0.1, 0.1, 0.7]);
+    }
+    const req = await create("/supply-requests/pharmacy", {
+      pharmacyId: pharmacy.id, items: [{ drugId: moneyDrug.id, requestedQuantity: 9 }],
+    });
+    ok(await post(`/supply-requests/${req.id}/approve`, {
+      items: [{ drugId: moneyDrug.id, approvedQuantity: 9 }],
+    }), 200);
+    const received = result.receipt.items;
+    const shipment = await create("/shipments", {
+      supplyRequestId: req.id,
+      items: received.map(({ drugId, batchId, quantity }) => ({ drugId, batchId, sentQuantity: quantity })),
+    });
+    ok(await post(`/shipments/${shipment.id}/send`), 200);
+    ok(await post(`/shipments/${shipment.id}/receive`, {
+      items: received.map(({ drugId, batchId, quantity }) => ({ drugId, batchId, receivedQuantity: quantity })),
+    }), 200);
+    const sales = (discountType, discountValue, quantity = 3) => ({
+      pharmacyId: pharmacy.id, paymentMethodId: payment.id,
+      items: [{ drugId: moneyDrug.id, quantity, discountType, discountValue }],
+    });
+    invalidMoney(await post("/sales-invoices", sales("FIXED", 0.051)));
+    await Drug.updateOne({ _id: moneyDrug.id }, { sellingPrice: 90_000_000_000_000 });
+    const overflowSale = await post("/sales-invoices", sales("FIXED", 0.05));
+    assert.equal(overflowSale.status, 400);
+    assert.equal(overflowSale.body.data.code, "MONEY_OUT_OF_RANGE");
+    await Drug.updateOne({ _id: moneyDrug.id }, { sellingPrice: 0.33 });
+    const sold = await create("/sales-invoices", sales("FIXED", 0.05));
+    assert.equal(sold.subtotal, 0.99);
+    assert.equal(sold.discountTotal, 0.05);
+    assert.equal(sold.totalAmount, 0.94);
+    assert.deepEqual(sold.items.map(({ discountAmount }) => discountAmount), [0.02, 0.01, 0.02]);
+    assert.deepEqual(sold.items.map(({ lineTotal }) => lineTotal), [0.31, 0.32, 0.31]);
+
+    await t.test("sales report counts a discount once without changing the invoice", async () => {
+      const reportPath = `/reports/sales?pharmacyId=${pharmacy.id}&drugId=${moneyDrug.id}`;
+      const [report, otherReport] = await Promise.all([
+        get(reportPath),
+        get(`/reports/sales?drugId=${moneyDrug.id}&userId=${moneyDrug.id}`),
+      ]);
+      assert.deepEqual(report.totals, {
+        quantitySold: 3, grossAmount: 0.99, discountAmount: 0.05, netAmount: 0.94,
+      });
+      assert.equal(report.items.length, 1);
+      assert.equal(report.items[0].grossAmount, 0.99);
+      assert.equal(report.items[0].discountAmount, 0.05);
+      assert.equal(report.items[0].invoiceCount, 1);
+      assert.deepEqual(otherReport.items, []);
+      assert.deepEqual(otherReport.totals, {
+        quantitySold: 0, grossAmount: 0, discountAmount: 0, netAmount: 0,
+      });
+      const stored = await SalesInvoice.findById(sold.id);
+      assert.deepEqual([stored.subtotal, stored.discountTotal, stored.totalAmount], [0.99, 0.05, 0.94]);
+    });
+
+    await Drug.updateOne({ _id: moneyDrug.id }, { sellingPrice: 0.335 });
+    const concurrent = await Promise.all([
+      create("/sales-invoices", sales("PERCENTAGE", 0.125)),
+      create("/sales-invoices", sales("PERCENTAGE", 0.125)),
+    ]);
+    assert.notEqual(concurrent[0].invoiceNumber, concurrent[1].invoiceNumber);
+    for (const invoice of concurrent) {
+      assert.equal(invoice.subtotal, 1.01);
+      assert.equal(invoice.totalAmount, 1.01);
+      assert.equal(invoice.items[0].unitPrice, 0.335);
+    }
+    const combined = await get(`/reports/sales?pharmacyId=${pharmacy.id}&drugId=${moneyDrug.id}`);
+    assert.deepEqual(combined.totals, {
+      quantitySold: 9, grossAmount: 3.01, discountAmount: 0.05, netAmount: 2.96,
+    });
+    assert.equal(combined.items[0].invoiceCount, 3);
+    assert.equal((await Drug.findById(moneyDrug.id)).sellingPrice, 0.335);
+    assert.equal((await SalesInvoice.findById(sold.id)).totalAmount, 0.94);
+  });
+
+  await t.test("last active System Admin cannot be removed across concurrent edit and deactivate", async () => {
+    const admin2 = await session(ROLES.SYSTEM_ADMIN, "admin2");
+    const downgrade = { role: ROLES.PHARMACY_ADMIN, pharmacyIds: [pharmacy.id] };
+    assert.equal((await admin.request("POST", `/users/${admin.id}/deactivate`)).status, 400);
+    const outcomes = await Promise.all([
+      admin.request("PATCH", `/users/${admin.id}`, downgrade),
+      admin.request("POST", `/users/${admin2.id}/deactivate`),
+    ]);
+    assert.equal(outcomes.filter(({ status }) => status === 200).length, 1);
+    const active = await User.find({ role: ROLES.SYSTEM_ADMIN, isActive: true });
+    assert.equal(active.length, 1);
+    const remaining = String(active[0]._id) === admin.id ? admin : admin2;
+    for (const body of [downgrade, { isActive: false }]) {
+      const denied = await remaining.request("PATCH", `/users/${remaining.id}`, body);
+      assert.equal(denied.status, 400, JSON.stringify(denied.body));
+      assert.equal(denied.body.data.code, "LAST_ADMIN");
+    }
+    ok(await remaining.request("PATCH", `/users/${remaining.id}`, { firstName: "Updated" }), 200);
   });
 });

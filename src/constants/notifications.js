@@ -1,3 +1,5 @@
+import { positiveIntEnvironment } from "../config/environment.js";
+
 export const NOTIFICATION_TYPES = {
   LOW_STOCK: "LOW_STOCK",
   NEAR_EXPIRY: "NEAR_EXPIRY",
@@ -23,12 +25,10 @@ export const NOTIFICATION_CHANNELS = {
 
 export const NOTIFICATION_CHANNEL_VALUES = Object.values(NOTIFICATION_CHANNELS);
 
-export const DEFAULT_EXPIRY_ALERT_DAYS = Number(
-  process.env.EXPIRY_ALERT_DAYS ?? 30,
-);
+export const DEFAULT_EXPIRY_ALERT_DAYS = positiveIntEnvironment("EXPIRY_ALERT_DAYS", 30);
 
-export const AUDIT_LOG_RETENTION_DAYS = Number(
-  process.env.AUDIT_LOG_RETENTION_DAYS ?? 90,
-);
+export const AUDIT_LOG_RETENTION_DAYS = positiveIntEnvironment("AUDIT_LOG_RETENTION_DAYS", 90, {
+  max: Math.floor(2147483647 / 86400),
+});
 
 export const AUDIT_LOG_RETENTION_SECONDS = AUDIT_LOG_RETENTION_DAYS * 24 * 60 * 60;

@@ -10,29 +10,31 @@ import * as inventoryRepository from "../../inventory/repositories/inventory.rep
 import * as userRepository from "../../user/repositories/user.repository.js";
 import { notifyUsers } from "./notification.service.js";
 
-const getLocationRecipients = async (locationType, locationId) => {
+const getLocationRecipients = async (locationType, locationId, session) => {
   if (locationType === LOCATION_TYPES.PHARMACY) {
     const users = await userRepository.findActiveUsersByRolesAndPharmacy(
       [ROLES.PHARMACY_MANAGER, ROLES.PHARMACY_ADMIN],
       locationId,
+      session,
     );
 
-    return [...users, ...(await userRepository.findActiveSystemAdmins())];
+    return [...users, ...(await userRepository.findActiveSystemAdmins(session))];
   }
 
   const users = await userRepository.findActiveUsersByRolesAndWarehouse(
     [ROLES.WAREHOUSE_MANAGER],
     locationId,
+    session,
   );
 
-  return [...users, ...(await userRepository.findActiveSystemAdmins())];
+  return [...users, ...(await userRepository.findActiveSystemAdmins(session))];
 };
 
 const uniqueUsers = (users) =>
   [...new Map(users.map((user) => [String(user._id), user])).values()];
 
-export const checkLowStockAtLocation = async (locationType, locationId, drugId) => {
-  const drug = await drugRepository.findDrugById(drugId);
+export const checkLowStockAtLocation = async (locationType, locationId, drugId, options = {}) => {
+  const drug = await drugRepository.findDrugById(drugId, options.session);
 
   if (!drug || !drug.isActive || drug.minimumStockThreshold <= 0) {
     return [];
@@ -42,6 +44,7 @@ export const checkLowStockAtLocation = async (locationType, locationId, drugId) 
     locationType,
     locationId,
     drugId,
+    options.session,
   );
   const currentQty = totals[0]?.totalQuantity ?? 0;
 
@@ -49,7 +52,7 @@ export const checkLowStockAtLocation = async (locationType, locationId, drugId) 
     return [];
   }
 
-  const users = uniqueUsers(await getLocationRecipients(locationType, locationId));
+  const users = uniqueUsers(await getLocationRecipients(locationType, locationId, options.session));
   const dedupeKey = `low-stock:${locationType}:${locationId}:${drugId}`;
 
   return notifyUsers(users, {
@@ -65,7 +68,7 @@ export const checkLowStockAtLocation = async (locationType, locationId, drugId) 
       threshold: drug.minimumStockThreshold,
     },
     sendSmsAlert: true,
-  });
+  }, options);
 };
 
 const notifyForBatchAtLocations = async ({

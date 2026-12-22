@@ -5,11 +5,13 @@ import {
   MOVEMENT_DIRECTIONS,
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessLocation } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
 import * as drugRepository from "../../drug/repositories/drug.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { InventoryAdjustment } from "../models/inventoryAdjustment.model.js";
 import * as inventoryAdjustmentRepository from "../repositories/inventoryAdjustment.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -42,15 +44,6 @@ export const buildInventoryAdjustmentScopeFilter = (actor) => {
   return { $or: or };
 };
 
-const generateAdjustmentNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `ADJ-${date}-`;
-  const count =
-    await inventoryAdjustmentRepository.countInventoryAdjustmentsWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
-};
-
 const assertItemReferences = async (item) => {
   const [drug, batch] = await Promise.all([
     drugRepository.findDrugById(item.drugId),
@@ -79,13 +72,15 @@ export const createInventoryAdjustment = async (actor, payload) => {
     await assertItemReferences(item);
   }
 
+  const prefix = dailyDocumentPrefix("ADJ");
+  await initializeDocumentSequence(InventoryAdjustment, "adjustmentNumber", prefix);
   const session = await mongoose.startSession();
 
   try {
     let adjustment;
 
     await session.withTransaction(async () => {
-      const adjustmentNumber = await generateAdjustmentNumber();
+      const adjustmentNumber = await nextDocumentNumber(prefix, 4, session);
       const reference = `adjustment:${adjustmentNumber}`;
 
       for (const item of payload.items) {

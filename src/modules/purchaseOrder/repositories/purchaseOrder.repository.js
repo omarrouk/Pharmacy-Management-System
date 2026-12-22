@@ -29,5 +29,3 @@ export const updatePurchaseOrderById = (id, data, session, expectedStatus) =>
     runValidators: true,
     session,
   });
-
-export const countPurchaseOrdersForNumber = () => PurchaseOrder.countDocuments();

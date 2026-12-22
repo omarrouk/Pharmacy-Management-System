@@ -1,18 +1,21 @@
 import Joi from "joi";
-import { DISCOUNT_TYPE_VALUES } from "../../../constants/sales.js";
+import { moneyAmountSchema } from "../../../utils/moneyValidation.js";
+import { DISCOUNT_TYPES, DISCOUNT_TYPE_VALUES } from "../../../constants/sales.js";
 
 const objectId = Joi.string().hex().length(24);
 
-const discountFields = {
-  discountType: Joi.string()
-    .valid(...DISCOUNT_TYPE_VALUES)
-    .when("discountValue", {
-      is: Joi.number().greater(0),
-      then: Joi.required(),
-      otherwise: Joi.optional(),
-    }),
-  discountValue: Joi.number().min(0).default(0),
-};
+const saleItemSchema = Joi.object({
+  drugId: objectId.required(),
+  quantity: Joi.number().integer().min(1).required(),
+  batchId: objectId,
+  discountType: Joi.string().valid(...DISCOUNT_TYPE_VALUES),
+  discountValue: Joi.number().min(0).default(0).when("discountType", {
+    is: Joi.valid(DISCOUNT_TYPES.FIXED).required(),
+    then: moneyAmountSchema,
+  }),
+}).when(Joi.object({ discountValue: Joi.number().greater(0).required() }).unknown(), {
+  then: Joi.object({ discountType: Joi.required() }),
+});
 
 export const createSalesInvoiceSchema = Joi.object({
   pharmacyId: objectId.required(),
@@ -21,17 +24,7 @@ export const createSalesInvoiceSchema = Joi.object({
     name: Joi.string().trim().max(120).allow(""),
     nationalId: Joi.string().trim().max(50).allow(""),
   }).default({}),
-  items: Joi.array()
-    .items(
-      Joi.object({
-        drugId: objectId.required(),
-        quantity: Joi.number().integer().min(1).required(),
-        batchId: objectId,
-        ...discountFields,
-      }),
-    )
-    .min(1)
-    .required(),
+  items: Joi.array().items(saleItemSchema).min(1).required(),
 });
 
 export const listSalesInvoicesQuerySchema = Joi.object({

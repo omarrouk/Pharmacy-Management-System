@@ -5,6 +5,7 @@ import {
   MOVEMENT_DIRECTIONS,
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessWarehouse } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
@@ -12,6 +13,7 @@ import * as drugRepository from "../../drug/repositories/drug.repository.js";
 import * as purchaseReceiptRepository from "../../purchaseReceipt/repositories/purchaseReceipt.repository.js";
 import { getSupplierById } from "../../supplier/services/supplier.service.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { SupplierReturn } from "../models/supplierReturn.model.js";
 import * as supplierReturnRepository from "../repositories/supplierReturn.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -26,14 +28,6 @@ export const buildSupplierReturnScopeFilter = (actor) => {
   }
 
   return { warehouseId: { $in: actor.warehouseIds } };
-};
-
-const generateReturnNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `SRET-${date}-`;
-  const count = await supplierReturnRepository.countSupplierReturnsWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
 };
 
 export const createSupplierReturn = async (actor, payload) => {
@@ -76,13 +70,15 @@ export const createSupplierReturn = async (actor, payload) => {
     }
   }
 
+  const prefix = dailyDocumentPrefix("SRET");
+  await initializeDocumentSequence(SupplierReturn, "returnNumber", prefix);
   const session = await mongoose.startSession();
 
   try {
     let supplierReturn;
 
     await session.withTransaction(async () => {
-      const returnNumber = await generateReturnNumber();
+      const returnNumber = await nextDocumentNumber(prefix, 4, session);
       const reference = `supplierReturn:${returnNumber}`;
 
       for (const item of payload.items) {

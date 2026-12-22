@@ -1,4 +1,7 @@
-.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/tests.yml
 node_modules/
 .env
 PROGRESS.md

@@ -1,11 +1,12 @@
 import Joi from "joi";
+import { moneyAmountSchema } from "../../../utils/moneyValidation.js";
 
 const objectId = Joi.string().hex().length(24);
 
 const receiptItemSchema = Joi.object({
   drugId: objectId.required(),
   quantity: Joi.number().integer().min(1).required(),
-  unitCost: Joi.number().min(0).required(),
+  unitCost: moneyAmountSchema.required(),
   batchId: objectId,
   batchNumber: Joi.string().trim().min(2).max(50),
   expiryDate: Joi.date().iso(),

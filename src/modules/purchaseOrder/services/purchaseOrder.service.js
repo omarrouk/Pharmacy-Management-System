@@ -1,15 +1,12 @@
 import { ROLES } from "../../../constants/roles.js";
 import { PURCHASE_ORDER_STATUSES } from "../../../constants/purchaseOrder.js";
+import { initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessWarehouse } from "../../../utils/scope.js";
+import { PurchaseOrder } from "../models/purchaseOrder.model.js";
 import * as purchaseOrderRepository from "../repositories/purchaseOrder.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
-
-const generateOrderNumber = async () => {
-  const count = await purchaseOrderRepository.countPurchaseOrdersForNumber();
-  return `PO-${String(count + 1).padStart(6, "0")}`;
-};
 
 const canAccessPurchaseOrder = (actor, order) => {
   if (actor.role === ROLES.SYSTEM_ADMIN) {
@@ -30,6 +27,10 @@ export const buildPurchaseOrderScopeFilter = (actor) => {
 
   return { warehouseId: { $in: actor.warehouseIds } };
 };
+
+const orderPrefix = "PO-";
+export const preparePurchaseOrderSequence = () =>
+  initializeDocumentSequence(PurchaseOrder, "orderNumber", orderPrefix);
 
 export const createPurchaseOrderFromRequest = async (request, actor, session) => {
   const existing = await purchaseOrderRepository.findPurchaseOrderByRequestId(
@@ -62,7 +63,7 @@ export const createPurchaseOrderFromRequest = async (request, actor, session) =>
     );
   }
 
-  const orderNumber = await generateOrderNumber();
+  const orderNumber = await nextDocumentNumber(orderPrefix, 6, session);
 
   const order = await purchaseOrderRepository.createPurchaseOrder(
     {

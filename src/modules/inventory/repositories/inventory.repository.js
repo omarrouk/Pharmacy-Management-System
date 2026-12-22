@@ -40,7 +40,7 @@ export const decreaseQuantity = (
     { returnDocument: "after", session, runValidators: true },
   );
 
-export const sumDrugQuantityAtLocation = (locationType, locationId, drugId) =>
+export const sumDrugQuantityAtLocation = (locationType, locationId, drugId, session) =>
   Inventory.aggregate([
     {
       $match: {
@@ -50,7 +50,7 @@ export const sumDrugQuantityAtLocation = (locationType, locationId, drugId) =>
       },
     },
     { $group: { _id: null, totalQuantity: { $sum: "$quantity" } } },
-  ]);
+  ], { session });
 
 export const listPharmacyInventoryFefo = (pharmacyId, drugId) =>
   Inventory.aggregate([

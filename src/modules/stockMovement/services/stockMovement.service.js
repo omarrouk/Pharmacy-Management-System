@@ -14,6 +14,7 @@ import * as inventoryRepository from "../../inventory/repositories/inventory.rep
 import * as stockMovementRepository from "../repositories/stockMovement.repository.js";
 import { recordAuditLog } from "../../auditLog/services/auditLogRecorder.service.js";
 import { AUDIT_ACTIONS } from "../../../constants/audit.js";
+import { flushSmsAfterCommit } from "../../notification/services/notification.service.js";
 import { checkLowStockAtLocation } from "../../notification/services/alert.service.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -210,17 +211,23 @@ export const recordStockMovement = async (actor, payload) => {
   try {
     let result;
 
+    const pendingSms = [];
+
     await session.withTransaction(async () => {
+      pendingSms.length = 0;
       result = await applyStockMovement(payload, actor, session);
+
+      if (payload.direction === MOVEMENT_DIRECTIONS.OUT) {
+        await checkLowStockAtLocation(
+          payload.locationType,
+          payload.locationId,
+          payload.drugId,
+          { session, pendingSms },
+        );
+      }
     });
 
-    if (payload.direction === MOVEMENT_DIRECTIONS.OUT) {
-      await checkLowStockAtLocation(
-        payload.locationType,
-        payload.locationId,
-        payload.drugId,
-      );
-    }
+    await flushSmsAfterCommit(pendingSms);
 
     return result;
   } finally {

@@ -22,8 +22,3 @@ export const listPharmacyReturns = ({ filter = {}, skip = 0, limit = 20 } = {}) 
 
 export const countPharmacyReturns = (filter = {}) =>
   PharmacyReturn.countDocuments(filter);
-
-export const countPharmacyReturnsWithPrefix = (prefix) =>
-  PharmacyReturn.countDocuments({
-    returnNumber: { $regex: `^${prefix}` },
-  });

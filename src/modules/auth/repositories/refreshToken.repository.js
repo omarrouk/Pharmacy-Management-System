@@ -11,5 +11,5 @@ export const findActiveRefreshToken = (tokenHash) =>
 export const deleteRefreshToken = (tokenHash) =>
   RefreshToken.deleteOne({ tokenHash });
 
-export const deleteAllUserRefreshTokens = (userId) =>
-  RefreshToken.deleteMany({ userId });
+export const deleteAllUserRefreshTokens = (userId, session) =>
+  RefreshToken.deleteMany({ userId }, { session });

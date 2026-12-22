@@ -11,12 +11,12 @@ export const createNotification = (data, session) => {
 
 export const findNotificationById = (id) => Notification.findById(id);
 
-export const findUnreadByUserAndDedupeKey = (userId, dedupeKey) =>
+export const findUnreadByUserAndDedupeKey = (userId, dedupeKey, session) =>
   Notification.findOne({
     userId,
     dedupeKey,
     status: NOTIFICATION_STATUSES.UNREAD,
-  });
+  }, null, { session });
 
 export const listNotifications = ({ filter = {}, skip = 0, limit = 20 } = {}) =>
   Notification.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit);

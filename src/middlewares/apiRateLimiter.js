@@ -1,7 +1,8 @@
 import rateLimit from "express-rate-limit";
+import { positiveIntEnvironment } from "../config/environment.js";
 
-const windowMs = Number(process.env.API_RATE_LIMIT_WINDOW_MS ?? 15 * 60 * 1000);
-const max = Number(process.env.API_RATE_LIMIT_MAX ?? 300);
+const windowMs = positiveIntEnvironment("API_RATE_LIMIT_WINDOW_MS", 15 * 60 * 1000, { max: 2147483647 });
+const max = positiveIntEnvironment("API_RATE_LIMIT_MAX", 300);
 
 export const apiRateLimiter = rateLimit({
   windowMs,

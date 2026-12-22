@@ -1,6 +1,4 @@
-import dotenv from "dotenv";
-
-dotenv.config();
+import "dotenv/config";
 
 import { connectDatabase, disconnectDatabase } from "../config/database.js";
 import { ROLES } from "../constants/roles.js";

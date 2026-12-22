@@ -19,8 +19,3 @@ export const listInventoryAdjustments = ({
 
 export const countInventoryAdjustments = (filter = {}) =>
   InventoryAdjustment.countDocuments(filter);
-
-export const countInventoryAdjustmentsWithPrefix = (prefix) =>
-  InventoryAdjustment.countDocuments({
-    adjustmentNumber: { $regex: `^${prefix}` },
-  });

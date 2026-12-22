@@ -1,9 +1,8 @@
-import dotenv from "dotenv";
-
-dotenv.config();
+import "dotenv/config";
 
 import { createApp } from "./app.js";
 import { connectDatabase, disconnectDatabase } from "./config/database.js";
+import { ensureAuditLogRetention } from "./modules/auditLog/services/auditLogRetention.service.js";
 import { logger } from "./utils/logger.js";
 
 const mongoUri = process.env.MONGO_URI;
@@ -80,6 +79,12 @@ const start = async () => {
 
   try {
     await connectDatabase(mongoUri);
+
+    try {
+      await ensureAuditLogRetention();
+    } catch (error) {
+      logger.warn("Audit log retention could not be checked.", { error: error.message });
+    }
 
     const app = createApp();
 

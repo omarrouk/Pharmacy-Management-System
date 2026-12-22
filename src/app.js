@@ -2,7 +2,7 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
-import { getDatabaseHealth } from "./config/database.js";
+import { getDatabaseHealth, isDatabaseReady } from "./config/database.js";
 import { apiRateLimiter } from "./middlewares/apiRateLimiter.js";
 import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
 import { requestLogger } from "./middlewares/requestLogger.js";
@@ -57,9 +57,16 @@ export const createApp = () => {
   app.use(cookieParser());
   app.use(express.json({ limit: "1mb" }));
   app.use(requestLogger);
-  app.use("/api/v1", apiRateLimiter);
+  app.get("/api/v1/ready", async (_req, res) => {
+    const ready = await isDatabaseReady();
+    res.status(ready ? 200 : 503).json({
+      success: ready,
+      message: ready ? "Service is ready." : "Service is not ready.",
+      data: { database: { connected: ready } },
+    });
+  });
 
-  app.get("/api/v1/health", (req, res) => {
+  app.get("/api/v1/health", (_req, res) => {
     const database = getDatabaseHealth();
 
     res.status(200).json({
@@ -73,6 +80,8 @@ export const createApp = () => {
       },
     });
   });
+
+  app.use("/api/v1", apiRateLimiter);
 
   app.use("/api/v1/auth", authRoutes);
   app.use("/api/v1/users", userRoutes);

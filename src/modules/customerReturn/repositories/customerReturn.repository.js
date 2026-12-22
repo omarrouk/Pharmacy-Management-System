@@ -17,10 +17,6 @@ export const listCustomerReturns = ({ filter = {}, skip = 0, limit = 20 } = {}) 
 export const countCustomerReturns = (filter = {}) =>
   CustomerReturn.countDocuments(filter);
 
-export const countCustomerReturnsWithPrefix = (prefix) =>
-  CustomerReturn.countDocuments({
-    returnNumber: { $regex: `^${prefix}` },
-  });
 
 export const sumReturnedQuantitiesByInvoice = (salesInvoiceId, session) =>
   CustomerReturn.aggregate([

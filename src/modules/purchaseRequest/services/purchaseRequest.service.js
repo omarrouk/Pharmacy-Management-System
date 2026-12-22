@@ -7,7 +7,7 @@ import { canAccessWarehouse } from "../../../utils/scope.js";
 import * as drugRepository from "../../drug/repositories/drug.repository.js";
 import { assertActiveSupplier } from "../../supplier/services/supplier.service.js";
 import * as warehouseRepository from "../../warehouse/repositories/warehouse.repository.js";
-import { createPurchaseOrderFromRequest } from "../../purchaseOrder/services/purchaseOrder.service.js";
+import { createPurchaseOrderFromRequest, preparePurchaseOrderSequence } from "../../purchaseOrder/services/purchaseOrder.service.js";
 import * as purchaseRequestRepository from "../repositories/purchaseRequest.repository.js";
 import { recordAuditLog } from "../../auditLog/services/auditLogRecorder.service.js";
 import { AUDIT_ACTIONS } from "../../../constants/audit.js";
@@ -196,6 +196,7 @@ export const createPurchaseRequest = async (actor, payload) => {
     requestItems.every((item) => item.unitCost !== null && item.unitCost !== undefined);
 
   if (canSelfApprove) {
+    await preparePurchaseOrderSequence();
     const session = await mongoose.startSession();
 
     try {
@@ -275,6 +276,7 @@ export const getPurchaseRequestById = async (actor, id) => {
 };
 
 export const approvePurchaseRequest = async (actor, id, payload) => {
+  await preparePurchaseOrderSequence();
   const session = await mongoose.startSession();
 
   try {
@@ -293,22 +295,22 @@ export const approvePurchaseRequest = async (actor, id, payload) => {
 
       const approvedItems = buildApprovedItems(request.items, payload.items);
       result = await approveAndCreateOrder(id, approvedItems, actor, session);
-    });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.PURCHASE_REQUEST_APPROVE,
-      entityType: "PurchaseRequest",
-      entityId: String(id),
-      locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.request.warehouseId }],
-    });
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.PURCHASE_REQUEST_APPROVE,
+        entityType: "PurchaseRequest",
+        entityId: String(id),
+        locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.request.warehouseId }],
+      }, session);
 
-    if (result?.request) {
-      await notifyPurchaseRequestUpdate({
-        purchaseRequest: result.request,
-        title: "Purchase request approved",
-        message: `Purchase request ${id} was approved.`,
-      });
-    }
+      if (result?.request) {
+        await notifyPurchaseRequestUpdate({
+          purchaseRequest: result.request,
+          title: "Purchase request approved",
+          message: `Purchase request ${id} was approved.`,
+        }, session);
+      }
+    });
 
     return result;
   } finally {
@@ -317,41 +319,51 @@ export const approvePurchaseRequest = async (actor, id, payload) => {
 };
 
 export const rejectPurchaseRequest = async (actor, id, payload) => {
-  const request = await getPurchaseRequestOrThrow(id);
+  const session = await mongoose.startSession();
 
-  if (!canAccessWarehouse(actor, String(request.warehouseId))) {
-    throw new AppError("You cannot reject this purchase request.", 403, "FORBIDDEN");
+  try {
+    let updated;
+
+    await session.withTransaction(async () => {
+      const request = await getPurchaseRequestOrThrow(id, session);
+
+      if (!canAccessWarehouse(actor, String(request.warehouseId))) {
+        throw new AppError("You cannot reject this purchase request.", 403, "FORBIDDEN");
+      }
+
+      if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
+        throw new AppError("Only pending requests can be rejected.", 409, "INVALID_STATUS");
+      }
+
+      updated = await purchaseRequestRepository.updatePurchaseRequestById(id, {
+        status: PURCHASE_REQUEST_STATUSES.REJECTED,
+        rejectionReason: payload.rejectionReason,
+        approvedBy: actor._id,
+        approvedAt: new Date(),
+      }, request.status, session);
+
+      if (!updated) {
+        throw new AppError("Purchase request is no longer pending.", 409, "INVALID_STATUS");
+      }
+
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.PURCHASE_REQUEST_REJECT,
+        entityType: "PurchaseRequest",
+        entityId: String(id),
+        locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: updated.warehouseId }],
+      }, session);
+
+      await notifyPurchaseRequestUpdate({
+        purchaseRequest: updated,
+        title: "Purchase request rejected",
+        message: `Purchase request ${id} was rejected.`,
+      }, session);
+    });
+
+    return toPublic(updated);
+  } finally {
+    await session.endSession();
   }
-
-  if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError("Only pending requests can be rejected.", 409, "INVALID_STATUS");
-  }
-
-  const updated = await purchaseRequestRepository.updatePurchaseRequestById(id, {
-    status: PURCHASE_REQUEST_STATUSES.REJECTED,
-    rejectionReason: payload.rejectionReason,
-    approvedBy: actor._id,
-    approvedAt: new Date(),
-  }, request.status);
-
-  if (!updated) {
-    throw new AppError("Purchase request is no longer pending.", 409, "INVALID_STATUS");
-  }
-
-  await recordAuditLog(actor, {
-    action: AUDIT_ACTIONS.PURCHASE_REQUEST_REJECT,
-    entityType: "PurchaseRequest",
-    entityId: String(id),
-    locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: updated.warehouseId }],
-  });
-
-  await notifyPurchaseRequestUpdate({
-    purchaseRequest: updated,
-    title: "Purchase request rejected",
-    message: `Purchase request ${id} was rejected.`,
-  });
-
-  return toPublic(updated);
 };
 
 export const cancelPurchaseRequest = async (actor, id) => {

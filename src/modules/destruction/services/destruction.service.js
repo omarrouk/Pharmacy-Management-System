@@ -5,11 +5,13 @@ import {
   MOVEMENT_DIRECTIONS,
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
+import { dailyDocumentPrefix, initializeDocumentSequence, nextDocumentNumber } from "../../../utils/documentNumber.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessLocation } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
 import * as drugRepository from "../../drug/repositories/drug.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { Destruction } from "../models/destruction.model.js";
 import * as destructionRepository from "../repositories/destruction.repository.js";
 
 const toPublic = (doc) => doc.toJSON();
@@ -42,14 +44,6 @@ export const buildDestructionScopeFilter = (actor) => {
   return { $or: or };
 };
 
-const generateDestructionNumber = async () => {
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const prefix = `DEST-${date}-`;
-  const count = await destructionRepository.countDestructionsWithPrefix(prefix);
-
-  return `${prefix}${String(count + 1).padStart(4, "0")}`;
-};
-
 const assertItemReferences = async (item) => {
   const [drug, batch] = await Promise.all([
     drugRepository.findDrugById(item.drugId),
@@ -78,13 +72,15 @@ export const createDestruction = async (actor, payload) => {
     await assertItemReferences(item);
   }
 
+  const prefix = dailyDocumentPrefix("DEST");
+  await initializeDocumentSequence(Destruction, "destructionNumber", prefix);
   const session = await mongoose.startSession();
 
   try {
     let destruction;
 
     await session.withTransaction(async () => {
-      const destructionNumber = await generateDestructionNumber();
+      const destructionNumber = await nextDocumentNumber(prefix, 4, session);
       const reference = `destruction:${destructionNumber}`;
 
       for (const item of payload.items) {

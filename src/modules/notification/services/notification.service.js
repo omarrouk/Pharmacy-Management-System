@@ -5,6 +5,7 @@ import {
   NOTIFICATION_STATUSES,
   NOTIFICATION_TYPES,
 } from "../../../constants/notifications.js";
+import { logger } from "../../../utils/logger.js";
 import { AppError } from "../../../utils/appError.js";
 import * as userRepository from "../../user/repositories/user.repository.js";
 import * as notificationRepository from "../repositories/notification.repository.js";
@@ -26,7 +27,7 @@ export const notifyUser = async ({
   dedupeKey = "",
   metadata = {},
   sendSmsAlert = false,
-}) => {
+}, { session, pendingSms } = {}) => {
   if (!user?.isActive) {
     return null;
   }
@@ -35,6 +36,7 @@ export const notifyUser = async ({
     const existing = await notificationRepository.findUnreadByUserAndDedupeKey(
       user._id,
       dedupeKey,
+      session,
     );
 
     if (existing) {
@@ -51,13 +53,15 @@ export const notifyUser = async ({
     channel: NOTIFICATION_CHANNELS.IN_APP,
     dedupeKey,
     metadata,
-  });
+  }, session);
 
   if (sendSmsAlert && managerRolesForSms.has(user.role)) {
-    await sendSms({
-      to: user.email,
-      message: `${title}: ${message}`,
-    });
+    const sms = { to: user.email, message: `${title}: ${message}` };
+    if (session) {
+      pendingSms.push(sms);
+    } else {
+      await sendSms(sms);
+    }
 
     await notificationRepository.createNotification({
       userId: user._id,
@@ -68,17 +72,27 @@ export const notifyUser = async ({
       channel: NOTIFICATION_CHANNELS.SMS,
       dedupeKey: dedupeKey ? `${dedupeKey}:sms` : "",
       metadata,
-    });
+    }, session);
   }
 
   return toPublic(notification);
 };
 
-export const notifyUsers = async (users, payload) => {
+export const flushSmsAfterCommit = async (messages) => {
+  for (const message of messages) {
+    try {
+      await sendSms(message);
+    } catch (error) {
+      logger.error("Post-commit SMS adapter failed.", { error: error.message });
+    }
+  }
+};
+
+export const notifyUsers = async (users, payload, options) => {
   const results = [];
 
   for (const user of users) {
-    const notification = await notifyUser({ user, ...payload });
+    const notification = await notifyUser({ user, ...payload }, options);
     if (notification) {
       results.push(notification);
     }
@@ -136,7 +150,7 @@ export const markAllAsRead = async (actor) => {
   return { marked: true };
 };
 
-export const notifySupplyRequestUpdate = async ({ supplyRequest, title, message }) => {
+export const notifySupplyRequestUpdate = async ({ supplyRequest, title, message }, session) => {
   const pharmacyId =
     supplyRequest.destinationType === "pharmacy"
       ? supplyRequest.destinationId
@@ -157,6 +171,7 @@ export const notifySupplyRequestUpdate = async ({ supplyRequest, title, message 
       ...(await userRepository.findActiveUsersByRolesAndPharmacy(
         [ROLES.PHARMACY_MANAGER, ROLES.PHARMACY_ADMIN],
         pharmacyId,
+        session,
       )),
     );
   }
@@ -166,11 +181,12 @@ export const notifySupplyRequestUpdate = async ({ supplyRequest, title, message 
       ...(await userRepository.findActiveUsersByRolesAndWarehouse(
         [ROLES.WAREHOUSE_MANAGER],
         warehouseId,
+        session,
       )),
     );
   }
 
-  users.push(...(await userRepository.findActiveSystemAdmins()));
+  users.push(...(await userRepository.findActiveSystemAdmins(session)));
 
   const uniqueUsers = [...new Map(users.map((u) => [String(u._id), u])).values()];
 
@@ -180,10 +196,10 @@ export const notifySupplyRequestUpdate = async ({ supplyRequest, title, message 
     message,
     dedupeKey: `supply-request:${supplyRequest._id}:${title}`,
     metadata: { supplyRequestId: String(supplyRequest._id) },
-  });
+  }, { session });
 };
 
-export const notifyShipmentUpdate = async ({ shipment, title, message }) => {
+export const notifyShipmentUpdate = async ({ shipment, title, message }, session) => {
   const users = [];
   const pharmacyId =
     shipment.destinationType === "pharmacy"
@@ -203,6 +219,7 @@ export const notifyShipmentUpdate = async ({ shipment, title, message }) => {
       ...(await userRepository.findActiveUsersByRolesAndPharmacy(
         [ROLES.PHARMACY_MANAGER, ROLES.PHARMACY_EMPLOYEE, ROLES.PHARMACIST],
         pharmacyId,
+        session,
       )),
     );
   }
@@ -212,6 +229,7 @@ export const notifyShipmentUpdate = async ({ shipment, title, message }) => {
       ...(await userRepository.findActiveUsersByRolesAndWarehouse(
         [ROLES.WAREHOUSE_MANAGER, ROLES.WAREHOUSE_EMPLOYEE],
         warehouseId,
+        session,
       )),
     );
   }
@@ -224,23 +242,24 @@ export const notifyShipmentUpdate = async ({ shipment, title, message }) => {
     message,
     dedupeKey: `shipment:${shipment._id}:${title}`,
     metadata: { shipmentId: String(shipment._id) },
-  });
+  }, { session });
 };
 
 export const notifyPurchaseRequestUpdate = async ({
   purchaseRequest,
   title,
   message,
-}) => {
+}, session) => {
   const warehouseId = purchaseRequest.warehouseId;
   const requestId = String(purchaseRequest._id ?? purchaseRequest.id);
 
   const users = await userRepository.findActiveUsersByRolesAndWarehouse(
     [ROLES.WAREHOUSE_MANAGER],
     warehouseId,
+    session,
   );
 
-  users.push(...(await userRepository.findActiveSystemAdmins()));
+  users.push(...(await userRepository.findActiveSystemAdmins(session)));
 
   const uniqueUsers = [...new Map(users.map((u) => [String(u._id), u])).values()];
 
@@ -250,5 +269,5 @@ export const notifyPurchaseRequestUpdate = async ({
     message,
     dedupeKey: `purchase-request:${requestId}:${title}`,
     metadata: { purchaseRequestId: requestId },
-  });
+  }, { session });
 };

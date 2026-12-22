@@ -1,9 +1,10 @@
 import Joi from "joi";
+import { moneyAmountSchema } from "../../../utils/moneyValidation.js";
 
 const objectId = Joi.string().hex().length(24);
 
 export const updateSellingPriceSchema = Joi.object({
-  sellingPrice: Joi.number().min(0).required(),
+  sellingPrice: moneyAmountSchema.required(),
 });
 
 export const listPriceHistoryQuerySchema = Joi.object({

@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { ROLES } from "../../../constants/roles.js";
 import { LOCATION_TYPES } from "../../../constants/stockMovement.js";
 import {
@@ -234,168 +235,188 @@ export const getSupplyRequestById = async (actor, id) => {
 };
 
 export const approveSupplyRequest = async (actor, id, payload) => {
-  const request = await getSupplyRequestOrThrow(id);
+  const session = await mongoose.startSession();
 
-  if (!canAccessLocation(actor, request.sourceType, String(request.sourceId))) {
-    throw new AppError(
-      "You cannot approve requests for this source location.",
-      403,
-      "FORBIDDEN",
-    );
-  }
+  try {
+    let updated;
 
-  if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError(
-      "Only pending requests can be approved.",
-      409,
-      "INVALID_STATUS",
-    );
-  }
+    await session.withTransaction(async () => {
+      const request = await getSupplyRequestOrThrow(id, session);
 
-  const requestDrugIds = new Set(request.items.map((item) => String(item.drugId)));
-  const approvalDrugIds = payload.items.map((item) => String(item.drugId));
+      if (!canAccessLocation(actor, request.sourceType, String(request.sourceId))) {
+        throw new AppError(
+          "You cannot approve requests for this source location.",
+          403,
+          "FORBIDDEN",
+        );
+      }
 
-  if (
-    approvalDrugIds.length !== requestDrugIds.size ||
-    approvalDrugIds.some((drugId) => !requestDrugIds.has(drugId))
-  ) {
-    throw new AppError(
-      "Approval items must match all drugs on the request.",
-      400,
-      "ITEM_MISMATCH",
-    );
-  }
+      if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
+        throw new AppError(
+          "Only pending requests can be approved.",
+          409,
+          "INVALID_STATUS",
+        );
+      }
 
-  const approvalMap = new Map(
-    payload.items.map((item) => [String(item.drugId), item]),
-  );
+      const requestDrugIds = new Set(request.items.map((item) => String(item.drugId)));
+      const approvalDrugIds = payload.items.map((item) => String(item.drugId));
 
-  const updatedItems = request.items.map((item) => {
-    const approval = approvalMap.get(String(item.drugId));
-    const approvedQuantity = approval.approvedQuantity;
+      if (
+        approvalDrugIds.length !== requestDrugIds.size ||
+        approvalDrugIds.some((drugId) => !requestDrugIds.has(drugId))
+      ) {
+        throw new AppError(
+          "Approval items must match all drugs on the request.",
+          400,
+          "ITEM_MISMATCH",
+        );
+      }
 
-    if (approvedQuantity > item.requestedQuantity) {
-      throw new AppError(
-        "Approved quantity cannot exceed requested quantity.",
-        400,
-        "INVALID_APPROVED_QUANTITY",
+      const approvalMap = new Map(
+        payload.items.map((item) => [String(item.drugId), item]),
       );
-    }
 
-    if (
-      approvedQuantity < item.requestedQuantity &&
-      !approval.itemReason?.trim()
-    ) {
-      throw new AppError(
-        "itemReason is required when approved quantity is reduced.",
-        400,
-        "ITEM_REASON_REQUIRED",
-      );
-    }
+      const updatedItems = request.items.map((item) => {
+        const approval = approvalMap.get(String(item.drugId));
+        const approvedQuantity = approval.approvedQuantity;
 
-    if (approvedQuantity === 0 && !approval.itemReason?.trim()) {
-      throw new AppError(
-        "itemReason is required when an item is rejected.",
-        400,
-        "ITEM_REASON_REQUIRED",
-      );
-    }
+        if (approvedQuantity > item.requestedQuantity) {
+          throw new AppError(
+            "Approved quantity cannot exceed requested quantity.",
+            400,
+            "INVALID_APPROVED_QUANTITY",
+          );
+        }
 
-    return {
-      drugId: item.drugId,
-      requestedQuantity: item.requestedQuantity,
-      approvedQuantity,
-      itemReason: approval.itemReason ?? "",
-    };
-  });
+        if (
+          approvedQuantity < item.requestedQuantity &&
+          !approval.itemReason?.trim()
+        ) {
+          throw new AppError(
+            "itemReason is required when approved quantity is reduced.",
+            400,
+            "ITEM_REASON_REQUIRED",
+          );
+        }
 
-  const hasApprovedQty = updatedItems.some((item) => item.approvedQuantity > 0);
+        if (approvedQuantity === 0 && !approval.itemReason?.trim()) {
+          throw new AppError(
+            "itemReason is required when an item is rejected.",
+            400,
+            "ITEM_REASON_REQUIRED",
+          );
+        }
 
-  if (!hasApprovedQty) {
-    throw new AppError(
-      "At least one item must have approved quantity greater than zero. Use reject instead.",
-      400,
-      "NO_APPROVED_ITEMS",
-    );
+        return {
+          drugId: item.drugId,
+          requestedQuantity: item.requestedQuantity,
+          approvedQuantity,
+          itemReason: approval.itemReason ?? "",
+        };
+      });
+
+      const hasApprovedQty = updatedItems.some((item) => item.approvedQuantity > 0);
+
+      if (!hasApprovedQty) {
+        throw new AppError(
+          "At least one item must have approved quantity greater than zero. Use reject instead.",
+          400,
+          "NO_APPROVED_ITEMS",
+        );
+      }
+
+      updated = await supplyRequestRepository.updateSupplyRequestById(id, {
+        status: SUPPLY_REQUEST_STATUSES.APPROVED,
+        items: updatedItems,
+        approvedBy: actor._id,
+        approvedAt: new Date(),
+      }, request.status, session);
+
+      if (!updated) {
+        throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
+      }
+
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.SUPPLY_REQUEST_APPROVE,
+        entityType: "SupplyRequest",
+        entityId: String(id),
+        locations: [
+          { type: updated.sourceType, id: updated.sourceId },
+          { type: updated.destinationType, id: updated.destinationId },
+        ],
+      }, session);
+
+      await notifySupplyRequestUpdate({
+        supplyRequest: updated,
+        title: "Supply request approved",
+        message: `Supply request ${id} was approved.`,
+      }, session);
+    });
+
+    return toPublic(updated);
+  } finally {
+    await session.endSession();
   }
-
-  const updated = await supplyRequestRepository.updateSupplyRequestById(id, {
-    status: SUPPLY_REQUEST_STATUSES.APPROVED,
-    items: updatedItems,
-    approvedBy: actor._id,
-    approvedAt: new Date(),
-  }, request.status);
-
-  if (!updated) {
-    throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
-  }
-
-  await recordAuditLog(actor, {
-    action: AUDIT_ACTIONS.SUPPLY_REQUEST_APPROVE,
-    entityType: "SupplyRequest",
-    entityId: String(id),
-    locations: [
-      { type: updated.sourceType, id: updated.sourceId },
-      { type: updated.destinationType, id: updated.destinationId },
-    ],
-  });
-
-  await notifySupplyRequestUpdate({
-    supplyRequest: updated,
-    title: "Supply request approved",
-    message: `Supply request ${id} was approved.`,
-  });
-
-  return toPublic(updated);
 };
 
 export const rejectSupplyRequest = async (actor, id, payload) => {
-  const request = await getSupplyRequestOrThrow(id);
+  const session = await mongoose.startSession();
 
-  if (!canAccessLocation(actor, request.sourceType, String(request.sourceId))) {
-    throw new AppError(
-      "You cannot reject requests for this source location.",
-      403,
-      "FORBIDDEN",
-    );
+  try {
+    let updated;
+
+    await session.withTransaction(async () => {
+      const request = await getSupplyRequestOrThrow(id, session);
+
+      if (!canAccessLocation(actor, request.sourceType, String(request.sourceId))) {
+        throw new AppError(
+          "You cannot reject requests for this source location.",
+          403,
+          "FORBIDDEN",
+        );
+      }
+
+      if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
+        throw new AppError(
+          "Only pending requests can be rejected.",
+          409,
+          "INVALID_STATUS",
+        );
+      }
+
+      updated = await supplyRequestRepository.updateSupplyRequestById(id, {
+        status: SUPPLY_REQUEST_STATUSES.REJECTED,
+        rejectionReason: payload.rejectionReason,
+        approvedBy: actor._id,
+        approvedAt: new Date(),
+      }, request.status, session);
+
+      if (!updated) {
+        throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
+      }
+
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.SUPPLY_REQUEST_REJECT,
+        entityType: "SupplyRequest",
+        entityId: String(id),
+        locations: [
+          { type: updated.sourceType, id: updated.sourceId },
+          { type: updated.destinationType, id: updated.destinationId },
+        ],
+      }, session);
+
+      await notifySupplyRequestUpdate({
+        supplyRequest: updated,
+        title: "Supply request rejected",
+        message: `Supply request ${id} was rejected.`,
+      }, session);
+    });
+
+    return toPublic(updated);
+  } finally {
+    await session.endSession();
   }
-
-  if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError(
-      "Only pending requests can be rejected.",
-      409,
-      "INVALID_STATUS",
-    );
-  }
-
-  const updated = await supplyRequestRepository.updateSupplyRequestById(id, {
-    status: SUPPLY_REQUEST_STATUSES.REJECTED,
-    rejectionReason: payload.rejectionReason,
-    approvedBy: actor._id,
-    approvedAt: new Date(),
-  }, request.status);
-
-  if (!updated) {
-    throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
-  }
-
-  await recordAuditLog(actor, {
-    action: AUDIT_ACTIONS.SUPPLY_REQUEST_REJECT,
-    entityType: "SupplyRequest",
-    entityId: String(id),
-    locations: [
-      { type: updated.sourceType, id: updated.sourceId },
-      { type: updated.destinationType, id: updated.destinationId },
-    ],
-  });
-
-  await notifySupplyRequestUpdate({
-    supplyRequest: updated,
-    title: "Supply request rejected",
-    message: `Supply request ${id} was rejected.`,
-  });
-
-  return toPublic(updated);
 };
 
 export const cancelSupplyRequest = async (actor, id) => {

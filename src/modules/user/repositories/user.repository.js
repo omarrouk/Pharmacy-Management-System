@@ -1,13 +1,13 @@
 import { ROLES } from "../../../constants/roles.js";
 import { User } from "../models/user.model.js";
 
-export const findUserByEmail = (email, { includePassword = false } = {}) => {
-  const query = User.findOne({ email: email.toLowerCase() });
+export const findUserByEmail = (email, { includePassword = false, session } = {}) => {
+  const query = User.findOne({ email: email.toLowerCase() }, null, { session });
   return includePassword ? query.select("+passwordHash") : query;
 };
 
-export const findUserById = (id, { includePassword = false } = {}) => {
-  const query = User.findById(id);
+export const findUserById = (id, { includePassword = false, session } = {}) => {
+  const query = User.findById(id, null, { session });
   return includePassword ? query.select("+passwordHash") : query;
 };
 
@@ -18,28 +18,29 @@ export const listUsers = ({ filter = {}, skip = 0, limit = 20 } = {}) =>
 
 export const countUsers = (filter = {}) => User.countDocuments(filter);
 
-export const updateUserById = (id, data) =>
+export const updateUserById = (id, data, session) =>
   User.findByIdAndUpdate(id, data, {
     returnDocument: "after",
     runValidators: true,
+    session,
   });
 
-export const countAdmins = () =>
-  User.countDocuments({ role: ROLES.SYSTEM_ADMIN, isActive: true });
+export const countAdmins = (session) =>
+  User.countDocuments({ role: ROLES.SYSTEM_ADMIN, isActive: true }).session(session);
 
-export const findActiveSystemAdmins = () =>
-  User.find({ role: ROLES.SYSTEM_ADMIN, isActive: true });
+export const findActiveSystemAdmins = (session) =>
+  User.find({ role: ROLES.SYSTEM_ADMIN, isActive: true }, null, { session });
 
-export const findActiveUsersByRolesAndPharmacy = (roles, pharmacyId) =>
+export const findActiveUsersByRolesAndPharmacy = (roles, pharmacyId, session) =>
   User.find({
     role: { $in: roles },
     isActive: true,
     pharmacyIds: pharmacyId,
-  });
+  }, null, { session });
 
-export const findActiveUsersByRolesAndWarehouse = (roles, warehouseId) =>
+export const findActiveUsersByRolesAndWarehouse = (roles, warehouseId, session) =>
   User.find({
     role: { $in: roles },
     isActive: true,
     warehouseIds: warehouseId,
-  });
+  }, null, { session });

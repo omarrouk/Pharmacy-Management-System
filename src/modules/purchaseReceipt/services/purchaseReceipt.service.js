@@ -6,6 +6,7 @@ import {
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
 import { PURCHASE_ORDER_STATUSES } from "../../../constants/purchaseOrder.js";
+import { lineTotalCents, moneyFromCents } from "../../../utils/money.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessWarehouse } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
@@ -154,6 +155,7 @@ export const receivePurchase = async (actor, payload) => {
       await updateOrderAfterReceipt(order, payload.items, session);
 
       const receiptItems = [];
+      let totalCents = 0n;
 
       for (const item of payload.items) {
         const batch = await resolveBatch(
@@ -163,7 +165,8 @@ export const receivePurchase = async (actor, payload) => {
           session,
         );
 
-        const lineTotal = item.quantity * item.unitCost;
+        const lineCents = lineTotalCents(item.quantity, item.unitCost);
+        totalCents += lineCents;
 
         await applyStockMovement(
           {
@@ -185,14 +188,11 @@ export const receivePurchase = async (actor, payload) => {
           batchId: batch._id,
           quantity: item.quantity,
           unitCost: item.unitCost,
-          lineTotal,
+          lineTotal: moneyFromCents(lineCents),
         });
       }
 
-      const totalAmount = receiptItems.reduce(
-        (sum, item) => sum + item.lineTotal,
-        0,
-      );
+      const totalAmount = moneyFromCents(totalCents);
 
       const receipt = await purchaseReceiptRepository.createPurchaseReceipt(
         {
@@ -225,14 +225,14 @@ export const receivePurchase = async (actor, payload) => {
         receipt: toPublic(receipt),
         invoice: toPublic(invoice),
       };
-    });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.PURCHASE_RECEIVE,
-      entityType: "PurchaseReceipt",
-      entityId: String(result.receipt.id),
-      locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.receipt.warehouseId }],
-      metadata: { invoiceNumber: payload.invoiceNumber },
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.PURCHASE_RECEIVE,
+        entityType: "PurchaseReceipt",
+        entityId: String(result.receipt.id),
+        locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.receipt.warehouseId }],
+        metadata: { invoiceNumber: payload.invoiceNumber },
+      }, session);
     });
 
     return result;

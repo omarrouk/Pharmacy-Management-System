@@ -15,8 +15,3 @@ export const listSupplierReturns = ({ filter = {}, skip = 0, limit = 20 } = {}) 
 
 export const countSupplierReturns = (filter = {}) =>
   SupplierReturn.countDocuments(filter);
-
-export const countSupplierReturnsWithPrefix = (prefix) =>
-  SupplierReturn.countDocuments({
-    returnNumber: { $regex: `^${prefix}` },
-  });

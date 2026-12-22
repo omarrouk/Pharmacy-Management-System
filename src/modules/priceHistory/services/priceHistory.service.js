@@ -56,13 +56,13 @@ export const updateSellingPrice = async (actor, drugId, payload) => {
         },
         session,
       );
-    });
 
-    await recordAuditLog(actor, {
-      action: AUDIT_ACTIONS.DRUG_PRICE_UPDATE,
-      entityType: "Drug",
-      entityId: String(drugId),
-      metadata: { previousPrice, newPrice },
+      await recordAuditLog(actor, {
+        action: AUDIT_ACTIONS.DRUG_PRICE_UPDATE,
+        entityType: "Drug",
+        entityId: String(drugId),
+        metadata: { previousPrice, newPrice },
+      }, session);
     });
 
     return toPublic(updated);

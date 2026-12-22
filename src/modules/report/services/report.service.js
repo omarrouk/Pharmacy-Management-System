@@ -182,7 +182,7 @@ export const getSalesReport = async (actor, query) => {
         },
         invoiceCount: { $addToSet: "$_id" },
         quantitySold: { $sum: "$items.quantity" },
-        grossAmount: { $sum: "$items.lineTotal" },
+        netAmount: { $sum: "$items.lineTotal" },
         discountAmount: { $sum: "$items.discountAmount" },
       },
     },
@@ -203,7 +203,7 @@ export const getSalesReport = async (actor, query) => {
         drugName: "$drug.name",
         invoiceCount: { $size: "$invoiceCount" },
         quantitySold: 1,
-        grossAmount: 1,
+        netAmount: 1,
         discountAmount: 1,
       },
     },
@@ -214,21 +214,25 @@ export const getSalesReport = async (actor, query) => {
   const totals = items.reduce(
     (acc, row) => {
       acc.quantitySold += row.quantitySold;
-      acc.grossAmount += row.grossAmount;
+      acc.netAmount += row.netAmount;
       acc.discountAmount += row.discountAmount;
       return acc;
     },
-    { quantitySold: 0, grossAmount: 0, discountAmount: 0 },
+    { quantitySold: 0, netAmount: 0, discountAmount: 0 },
   );
 
+  const roundAmount = (amount) => Math.round(amount * 100) / 100;
   return {
-    items: stringifyIds(items),
+    items: stringifyIds(items.map(({ netAmount, discountAmount, ...item }) => ({
+      ...item,
+      grossAmount: roundAmount(netAmount + discountAmount),
+      discountAmount: roundAmount(discountAmount),
+    }))),
     totals: {
       quantitySold: totals.quantitySold,
-      grossAmount: Math.round(totals.grossAmount * 100) / 100,
-      discountAmount: Math.round(totals.discountAmount * 100) / 100,
-      netAmount:
-        Math.round((totals.grossAmount - totals.discountAmount) * 100) / 100,
+      grossAmount: roundAmount(totals.netAmount + totals.discountAmount),
+      discountAmount: roundAmount(totals.discountAmount),
+      netAmount: roundAmount(totals.netAmount),
     },
   };
 };
