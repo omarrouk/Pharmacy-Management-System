@@ -395,7 +395,7 @@ Expected: pharmacy stock decreased by 2.
 | G6 | Record destruction | `POST` | `{{baseUrl}}/api/v1/destructions` |
 | G7 | Create inventory adjustment | `POST` | `{{baseUrl}}/api/v1/inventory-adjustments` |
 
-**G1** (use drugId + batchId from the sales invoice items)
+**G1** (use `drugId` + `batchId` from the sales invoice items; see the [return quantity limit](#return-quantity-limit))
 ```json
 {
   "salesInvoiceId": "{{salesInvoiceId}}",
@@ -427,7 +427,7 @@ Save → `pharmacyReturnId`
 
 **G3** — empty body
 
-**G4**
+**G4** (enter only what arrived in this installment; see [shipment receiving](#shipments))
 ```json
 {
   "items": [
@@ -514,7 +514,9 @@ Save → `pharmacyReturnId`
 }
 ```
 
-**H3 / H10** — empty body
+**H3** — empty body. Runs the low-stock and expiry scan on demand. This repository does not schedule the scan automatically.
+
+**H10** — empty body
 
 **H5b** — returns an Excel file (not JSON). In Postman: **Send and Download**. Same filters as list (`action`, `userId`, `entityType`, `entityId`).
 
@@ -544,6 +546,8 @@ Use `{{baseUrl}}` + path below. Auth cookies required except Health, Readiness, 
 | Get user | `GET` | `/api/v1/users/:id` |
 | Update user | `PATCH` | `/api/v1/users/:id` |
 | Deactivate user | `POST` | `/api/v1/users/:id/deactivate` |
+
+User updates cannot deactivate or change the role of the last active System Admin (`400 LAST_ADMIN`). The deactivate endpoint also guards against removing the last active System Admin and rejects self-deactivation first (`400 INVALID_ACTION`).
 
 Create user example:
 ```json
@@ -670,9 +674,15 @@ Statuses: `PENDING_APPROVAL` → `APPROVED` | `REJECTED` | `CANCELLED`
 
 Statuses: `PREPARED` → `SENT` → `PARTIALLY_RECEIVED` | `RECEIVED`.
 
-For shipment and pharmacy-return receiving, send `receivedQuantity` for **this installment**, not the running total. Include each drug/batch once; use zero for an item that did not arrive in this installment. The response shows the running `receivedQuantity` and remaining `shortageQuantity` for each item. For 100 units sent, requests for 60 and then 20 post 60 and 20 units to inventory; the record shows 80 received and 20 remaining.
+For shipment and pharmacy-return receiving, send `receivedQuantity` for **this installment**, not the running total. Include every sent drug/batch pair exactly once; use zero for a pair that did not arrive in this installment. The response shows the running `receivedQuantity` and remaining `shortageQuantity` for each item. For 100 units sent, requests for 60 and then 20 post 60 and 20 units to inventory; the record shows 80 received and 20 remaining.
 
-An installment beyond the current remaining quantity, or an attempt to receive a closed shipment/return again, returns `409` and does not post stock. Two equal partial installments can both be valid while quantity remains. Do not automatically resend a partial receive after a connection failure; check the updated receipt or stock movement history first. The API does not accept a separate installment ID.
+| HTTP | `data.code` | When receiving is rejected |
+|---|---|---|
+| 400 | `ITEM_MISMATCH` | Missing, unexpected, or repeated drug/batch pair |
+| 409 | `INVALID_RECEIVED_QUANTITY` | An installment exceeds what remains for a pair |
+| 409 | `INVALID_STATUS` | The transfer is unavailable for receipt or is not `SENT` or `PARTIALLY_RECEIVED` |
+
+A rejected receipt does not post stock. Two equal partial installments can both be valid while quantity remains. Do not automatically resend a partial receive after a connection failure; check the updated receipt or stock movement history first. The API does not accept a separate installment ID.
 
 ### Purchasing
 
@@ -717,7 +727,14 @@ Approve:
 
 PO statuses: `OPEN` → `PARTIALLY_RECEIVED` → `RECEIVED`.
 
-Each receipt uses a distinct `invoiceNumber`. The API rejects a number already recorded, a receipt beyond the current remaining quantity, or a receipt for a closed order with `409`, without posting stock.
+Send only what arrived in this receipt and use a distinct `invoiceNumber`. Quantities across batches of the same drug count together against its remaining ordered quantity. Rejected receipts do not post stock.
+
+| HTTP | `data.code` | When receiving is rejected |
+|---|---|---|
+| 400 | `DRUG_NOT_ON_ORDER` | A drug was not ordered |
+| 409 | `INVOICE_IN_USE` | The invoice number was already recorded |
+| 409 | `EXCEEDS_ORDERED_QUANTITY` | The receipt exceeds the remaining ordered quantity for a drug |
+| 409 | `INVALID_ORDER_STATUS` | The order is not `OPEN` or `PARTIALLY_RECEIVED` |
 
 ### Sales
 
@@ -739,6 +756,14 @@ Sales invoices are immutable after create.
 | Supplier returns list/create/get | | `/api/v1/supplier-returns` |
 | Destructions list/create/get | | `/api/v1/destructions` |
 | Inventory adjustments list/create/get | | `/api/v1/inventory-adjustments` |
+
+#### Return quantity limit
+
+`POST /api/v1/customer-returns` adds together the sold quantities on all invoice lines with the same `drugId` and `batchId`. Multiple lines for that pair in the request also count together. The remaining returnable quantity is the total sold for that pair minus prior returns against the same invoice for that pair.
+
+For example, if two invoice lines sold 2 and 3 units of the same drug and batch and 1 was already returned, up to 4 can still be returned. Requesting 5 returns `409 EXCEEDS_SOLD_QUANTITY` without adding stock. A pair absent from the invoice returns `400 ITEM_NOT_ON_INVOICE`.
+
+`POST /api/v1/pharmacy-returns/:id/receive` follows the same [installment and conflict rules as shipment receiving](#shipments).
 
 ### Notifications / audit / reports
 
@@ -762,11 +787,47 @@ Sales invoices are immutable after create.
 
 Report filters (when relevant): `from`, `to`, `pharmacyId`, `warehouseId`, `locationType`, `locationId`, `drugId`, `categoryId`, `supplierId`, `userId`
 
-Notification types: `LOW_STOCK`, `NEAR_EXPIRY`, `EXPIRED`, `SUPPLY_REQUEST`, `SHIPMENT`, `PURCHASE_REQUEST`
+Notification types: `LOW_STOCK`, `NEAR_EXPIRY`, `EXPIRED`, `SUPPLY_REQUEST`, `SHIPMENT`, `PURCHASE_REQUEST`.
+
+An authorized call to `POST /api/v1/notifications/run-alerts` runs both the low-stock and expiry scans. The expiry scan checks whether stocked batches are already expired or close to expiry at the time of the scan, using `EXPIRY_ALERT_DAYS` for the near-expiry window. This repository has no built-in scheduler for the scan. Some stock-changing operations also check low stock for the affected items.
+
+When an operation writes its audit records or notifications in the same transaction, a failed write rolls back the operation. Any SMS delivery triggered by that transaction runs only after commit. The current SMS adapter logs to the console; no text messages are sent.
+
+#### Sales report response
+
+`GET /api/v1/reports/sales` groups matching lines by pharmacy and drug. Each item shows `grossAmount` before discount and `discountAmount`. `data.totals.netAmount` is the total after subtracting the discount once; there is no `netAmount` on individual items.
+
+```json
+{
+  "success": true,
+  "message": "Sales report retrieved.",
+  "data": {
+    "items": [
+      {
+        "pharmacyId": "507f1f77bcf86cd799439011",
+        "drugId": "507f1f77bcf86cd799439012",
+        "drugName": "Example drug",
+        "invoiceCount": 1,
+        "quantitySold": 3,
+        "grossAmount": 0.99,
+        "discountAmount": 0.05
+      }
+    ],
+    "totals": {
+      "quantitySold": 3,
+      "grossAmount": 0.99,
+      "discountAmount": 0.05,
+      "netAmount": 0.94
+    }
+  }
+}
+```
+
+With no matches, `items` is empty and all four totals are zero. Report endpoints return JSON; the Excel download listed here is for audit logs only.
 
 ### Audit logs (read + Excel export)
 
-System Admin sees all audit records. A Pharmacy Admin, Pharmacy Manager, or Warehouse Manager only sees audit records for their linked locations. Both linked parties can see a transfer. Unlocated/general audit records are System Admin only. The same scope applies to the list, detail, and Excel export; an out-of-scope detail returns `404`.
+System Admin sees all audit records. A Pharmacy Admin, Pharmacy Manager, or Warehouse Manager only sees audit records for their linked locations. Both linked parties can see a transfer. Unlocated/general audit records are System Admin only. The same scope applies to the list, detail, and Excel export; a missing or out-of-scope detail returns `404 AUDIT_LOG_NOT_FOUND`.
 
 | Request name | Method | Path |
 |---|---|---|
@@ -778,9 +839,9 @@ Filters (list + export): `?action=auth.login` · `?userId=...` · `?entityType=S
 
 - Permission: `audit-logs.read` (managers + system admin)
 - Export returns a `.xlsx` file (`audit-logs-YYYY-MM-DD.xlsx`), not JSON — in Postman use **Send and Download**
-- Export has no pagination: it downloads **every** matching log (within the configured retention period)
+- Export has no pagination: it downloads all matching logs still in the collection within the caller's scope
 - Excel columns: Log ID, User ID, Action, Entity Type, Entity ID, Metadata, Created At
-- Read-only; logs auto-delete after **90 days** (MongoDB TTL)
+- Logs are read-only through the API. The default TTL is 90 days for an empty collection without an existing single-field `createdAt` index. See [Runtime and health checks](#runtime-and-health-checks) for existing collections.
 
 ---
 
@@ -797,8 +858,8 @@ Filters (list + export): `?action=auth.login` · `?userId=...` · `?entityType=S
 | `ITEM_REASON_REQUIRED` | Reduced approve qty | Add `itemReason` |
 | `EXCEEDS_ORDERED_QUANTITY` | Receive too much | Check remaining PO qty |
 | `INVOICE_IN_USE` | Duplicate invoice number | Use a new number |
-| `ITEM_NOT_ON_INVOICE` | Return item mismatch | Use exact sales invoice lines |
-| `EXCEEDS_SOLD_QUANTITY` | Return too much | Check prior returns |
+| `ITEM_NOT_ON_INVOICE` | Drug/batch pair was not sold on that invoice (HTTP 400) | Use a pair from the original invoice |
+| `EXCEEDS_SOLD_QUANTITY` | Return exceeds sold quantity minus prior returns (HTTP 409) | Check the [remaining returnable quantity](#return-quantity-limit) |
 | `BATCH_NOT_FROM_WAREHOUSE` | Pharmacy return invalid | Only return supply-received stock |
 | `BATCH_NOT_FROM_SUPPLIER` | Supplier return invalid | Use purchased batch |
 | `USE_PRICE_ENDPOINT` | Wrong price update path | Use `/drugs/:id/selling-price` |
@@ -831,7 +892,7 @@ Build a Postman collection from this file with:
 
 New selling prices, purchase unit costs, and fixed discounts accept at most two decimal places. More precision returns HTTP 400 (`VALIDATION_ERROR`); percentage discounts are rates, not currency amounts. Each purchase or sale line is rounded to the nearest cent, with exact halves rounded up. A sale's discount is calculated for the original line, then assigned across its batches so their discounts sum to the same amount. Invoice subtotals, discounts, and totals are summed in cents and returned as JSON numbers.
 
-For `GET /api/v1/reports/sales`, `grossAmount` is the matched lines before discount, `discountAmount` is the discount once, and totals `netAmount` is the amount after discount. For example, gross 0.99 and discount 0.05 give net 0.94.
+See the [sales report response](#sales-report-response) for how gross, discount, and net are reported.
 
 Historical prices and invoices are not rewritten. If an existing catalog price has more than two decimals, a new sale uses the stored price and rounds the extended line amount.
 
@@ -841,7 +902,7 @@ Use Node.js 22 for local runs and CI. The locked Mongoose and MongoDB driver req
 
 `API_RATE_LIMIT_WINDOW_MS`, `API_RATE_LIMIT_MAX`, and `EXPIRY_ALERT_DAYS` keep their `.env.example` defaults. When `days` is omitted from the near-expiry report, it uses `EXPIRY_ALERT_DAYS`.
 
-`AUDIT_LOG_RETENTION_DAYS` defaults to 90 and configures the TTL index when starting against an empty audit collection. Startup never shortens, drops, or replaces an existing TTL index. If an existing index uses a different retention, review that change separately before migrating it, because reducing retention can immediately make older records eligible for deletion. An existing collection with records and no TTL index is also left alone.
+`AUDIT_LOG_RETENTION_DAYS` defaults to 90. On startup, the application creates a TTL index on `createdAt` only if the audit collection is empty and has no single-field `createdAt` index. It leaves an existing single-field `createdAt` index as is, even if its retention differs or it has no TTL. It does not add the TTL index to a collection that already contains records. Review any retention change for existing collections separately; reducing retention can make older records eligible for deletion.
 
 ## Local integration tests
 

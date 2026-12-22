@@ -127,7 +127,7 @@ The system covers:
 - Inventory adjustments
 - Pricing and price history
 - Alerts and notifications
-- SMS notifications
+- Simulated SMS alerts
 - Audit logs
 - Reports
 
@@ -313,6 +313,7 @@ Additional rules:
 - A warehouse manager can manage more than one warehouse without merging those entities.
 - A pharmacy manager can also be an employee or pharmacist in the same pharmacy.
 - A Pharmacy Admin's linked entities are explicitly managed at the user account level.
+- The last active System Admin must keep that role and remain active.
 
 ---
 
@@ -659,14 +660,17 @@ The system records:
 ## 26. Receiving a Shipment
 
 - The receiving entity must confirm receipt.
-- The received quantity may be **less than the sent quantity**.
+- Each confirmation records the quantities in that installment and adds them to the running total.
+- Only the units in the accepted installment are added to inventory. An installment that exceeds what's left is rejected. Receiving closes when all sent units are received.
 
 **Example:**
 
 ```
-Sent     = 100
-Received = 90
-Shortage = 10 (recorded)
+Sent                = 100
+First installment   = 60
+Second installment  = 20
+Received to date    = 80
+Still to receive    = 20
 ```
 
 Upon confirmation:
@@ -744,7 +748,7 @@ When products are received from a supplier, the following must be recorded:
 7. Stock In movement
 8. Link to the purchase operation
 
-A single drug in a purchase can have multiple batches.
+A single drug in a purchase can have multiple batches. Each receipt covers only what arrived and must use a distinct invoice number. The system adds each accepted installment to the order totals and rejects duplicate invoice numbers, receipts exceeding what remains for a drug, or receipts on orders closed for receiving.
 
 ---
 
@@ -857,7 +861,7 @@ The system supports:
 - Percentage discount
 - Fixed amount discount
 
-Discount application is subject to user permissions.
+Discount application is subject to user permissions. New selling prices, purchase unit costs, and fixed discounts allow up to two decimal places. Percentage discounts are rates. Invoice line amounts are rounded to cents, and splitting a sale across batches does not change the total discount. Existing prices and issued invoices are not rewritten.
 
 ---
 
@@ -887,6 +891,7 @@ Sales Invoice --> Stock Out --> Pharmacy Inventory
 - A customer can return products to a pharmacy.
 - The return **must be linked to a prior sales invoice** from the same pharmacy.
 - **Independent returns (not linked to a sales invoice) are not permitted.**
+- For each drug and batch, add together all matching lines on the invoice. The eligible quantity is the total sold minus prior returns against that invoice for that drug and batch. Quantities in the current request also count together against that limit.
 
 Upon acceptance:
 
@@ -907,6 +912,7 @@ Pharmacy --> Primary Warehouse
 ```
 
 - Only products originally received from that warehouse can be returned.
+- The warehouse can receive the return in installments. The same rules for adding each installment, tracking the remaining quantity, and closing on full receipt apply as in [Receiving a Shipment](#26-receiving-a-shipment).
 
 Recorded data includes:
 
@@ -960,13 +966,7 @@ When current stock reaches or falls below the threshold:
 Current Stock <= Alert Threshold --> Notification Created
 ```
 
-**For warehouses:**
-- In-App Notification
-- SMS to Warehouse Manager
-
-**For pharmacies:**
-- In-App Notification
-- SMS / Notification to Pharmacy Manager
+Low stock creates an in-app notification for the responsible manager. The current SMS adapter simulates the alert; no text message is sent.
 
 System Admin and Pharmacy Admin also have access to all alerts for their linked entities.
 
@@ -974,19 +974,20 @@ System Admin and Pharmacy Admin also have access to all alerts for their linked 
 
 ## 44. Expiry Alerts
 
-The system monitors batch expiry dates.
+The system must notify users about stocked batches close to expiry and batches that have expired.
 
-- A system-wide configurable lead time triggers a **Near Expiry Notification**.
-- Upon actual expiry: an **Expired Notification** is generated.
-- All notifications are stored within the system.
+- When the expiry scan runs, a batch already past its expiry date qualifies for an **Expired Notification**. A batch not yet expired that falls within the system-wide lead time qualifies for a **Near Expiry Notification**.
+- The current application runs this check only when an authorized user requests an alert scan. The repository does not include a scheduler, so notices are not generated automatically at the expiry time.
+- Generated notifications are stored within the system.
 
 ---
 
 ## 45. Notifications
 
-**Supported notification types:**
-- In-App Notifications
-- SMS Notifications
+**Notification channels:**
+
+- In-app notifications
+- SMS alerts via a replaceable adapter, currently simulated through console logging
 
 **Notification requirements:**
 
@@ -1003,7 +1004,7 @@ The system monitors batch expiry dates.
 - Purchase Request updates
 - Other operations based on user permissions
 
-> The SMS provider must be **replaceable without modifying business logic** (abstracted via an interface/adapter).
+> Connecting a live SMS provider must not require changes to business rules. For transactional operations, delivery through the adapter must occur only after a successful commit.
 
 ---
 
@@ -1028,8 +1029,9 @@ The system maintains audit logs for all important operations.
 | Action |
 | Timestamp |
 
-- Audit logs are **immutable** (cannot be edited or deleted via the system).
-- Logs are **retained for 3 months**, then automatically purged.
+- Audit logs are **immutable** through the application.
+- System Admin can read all audit logs. Pharmacy Admin, Pharmacy Manager, and Warehouse Manager can read logs for their linked locations only. Managers linked to either side can see a transfer. General logs without a location are visible only to System Admin. The same scope applies to list, detail, and Excel export.
+- Retention is configurable and defaults to 90 days for a new audit collection. Startup does not replace an existing retention policy or activate automatic deletion on a collection that already has audit records. Changes to retention on existing collections must be reviewed separately.
 
 ---
 
@@ -1057,7 +1059,9 @@ The system provides reports covering:
 | Supplier |
 | User |
 
-Reports can support export to **Excel / PDF**.
+Sales reports show gross sales and discounts for the matching lines. The net total subtracts each discount once. Reporting does not change issued invoices.
+
+Excel/PDF exports for reports are not implemented. The existing Excel export is for audit logs only.
 
 ---
 
@@ -1175,10 +1179,10 @@ Reports can support export to **Excel / PDF**.
 **Actor:** Pharmacy Employee / Pharmacy Manager / Warehouse Employee / Warehouse Manager (at the destination)
 
 1. Open the shipment.
-2. Enter received quantities.
+2. Enter the quantities received in this installment.
 3. Confirm receipt.
-4. Record Stock In.
-5. Record shortage if received quantity is less than sent.
+4. Record Stock In only for this installment.
+5. Update the total received and remaining quantity; close the shipment when fully received.
 
 ---
 
@@ -1212,8 +1216,8 @@ Reports can support export to **Excel / PDF**.
 1. Record received products.
 2. Register batches.
 3. Record expiry dates.
-4. Record purchase cost.
-5. Update inventory.
+4. Record purchase cost and a distinct invoice number for this installment.
+5. Update inventory and the order totals for the accepted quantities.
 6. Record Stock In.
 
 ---
@@ -1241,8 +1245,8 @@ Reports can support export to **Excel / PDF**.
 **Actor:** Pharmacist / Pharmacy Employee / Pharmacy Manager
 
 1. Identify the original sales invoice.
-2. Select items to return.
-3. Enter quantities.
+2. Select the drugs and batches to return.
+3. Enter quantities within the amount sold minus prior returns for each drug and batch.
 4. Create return.
 5. Record Stock In.
 
@@ -1257,7 +1261,7 @@ Reports can support export to **Excel / PDF**.
 3. Define quantities.
 4. Create return.
 5. Record Stock Out from pharmacy.
-6. Record Stock In for warehouse upon receipt.
+6. Record Stock In at the warehouse for each installment; close the return when fully received.
 
 ---
 
@@ -1304,23 +1308,22 @@ Reports can support export to **Excel / PDF**.
 
 ### UC-20: Monitor Low Stock
 
-**Actor:** System (automated)
+**Actor:** System (during stock changes that check low stock or when an authorized user runs the alert scan)
 
 1. Check inventory levels.
 2. Compare current stock against threshold.
 3. Create notification.
-4. Send SMS to appropriate manager.
+4. Simulate the SMS alert for the responsible manager using the current adapter.
 
 ---
 
 ### UC-21: Monitor Expiry
 
-**Actor:** System (automated)
+**Actor:** Authorized user (initiates the scan); system (checks batches and creates notices)
 
-1. Check expiry dates.
-2. Identify near-expiry batches.
-3. Create Near Expiry notification.
-4. Upon expiry, create Expired notification.
+1. Run the alert scan.
+2. Check the expiry dates against the scan time and the configured lead time.
+3. Create Near Expiry or Expired notifications for qualifying batches.
 
 ---
 
@@ -1534,7 +1537,6 @@ APIs must be organized by domain and must use versioning.
 ```
 /api/v1/auth
 /api/v1/users
-/api/v1/permissions
 /api/v1/pharmacies
 /api/v1/warehouses
 /api/v1/drugs
@@ -1551,6 +1553,7 @@ APIs must be organized by domain and must use versioning.
 /api/v1/purchase-orders
 /api/v1/purchase-receipts
 /api/v1/purchase-invoices
+/api/v1/payment-methods
 /api/v1/sales-invoices
 /api/v1/customer-returns
 /api/v1/pharmacy-returns
@@ -1662,7 +1665,7 @@ Create Stock Movement
 Audit Log
 ```
 
-A partial success that results in inconsistent data is not acceptable.
+When audit records and notifications are part of a transaction, they must succeed with the operation or roll back with it. External notification delivery must not take place before a successful commit.
 
 ---
 
@@ -1735,7 +1738,7 @@ Tests must cover all critical operations:
 | **Maintainability** | Code must be modular and extensible. |
 | **Auditability** | All important operations must be traceable. |
 | **Availability** | The system must be designed to run in a production environment with support for health checks, monitoring, and logging. |
-| **Data Retention** | Audit logs are retained for 3 months and then automatically deleted. |
+| **Data Retention** | Audit log retention is configurable. The default for new audit collections is 90 days; see [Audit Logs](#46-audit-logs). |
 
 ---
 
@@ -1775,7 +1778,7 @@ Tests must cover all critical operations:
 | 30 | Sending a shipment results in Stock Out from source. |
 | 31 | Receiving a shipment results in Stock In at destination. |
 | 32 | Received quantity can be less than sent quantity. |
-| 33 | Partial receiving is allowed. |
+| 33 | Each partial receipt adds only that installment to inventory and running totals. A receipt cannot exceed the remaining quantity. |
 | 34 | Purchases flow from Supplier to Warehouse only. |
 | 35 | Purchase requests created by employees require manager approval. |
 | 36 | Warehouse Managers can self-approve purchase requests they create. |
@@ -1796,8 +1799,8 @@ Tests must cover all critical operations:
 | 51 | Completed batch / receipt data is not directly modified. |
 | 52 | Corrections are made through documented adjustments. |
 | 53 | Audit logs are immutable and cannot be edited or deleted via the system. |
-| 54 | Audit logs are retained for 3 months. |
-| 55 | Low stock triggers In-App Notification and SMS to the responsible manager. |
+| 54 | Audit log retention is configurable with a 90-day default for new collections. Only System Admin has unrestricted audit access. |
+| 55 | Low stock triggers an in-app notification to the responsible manager. SMS delivery is simulated. |
 | 56 | Expiry notifications cover both Near Expiry and Expired states. |
 | 57 | Notifications are stored within the system. |
 | 58 | Authentication uses Access Token and Refresh Token. |
@@ -1805,6 +1808,10 @@ Tests must cover all critical operations:
 | 60 | All security decisions are enforced on the backend. |
 | 61 | Critical operations must maintain atomicity and data integrity. |
 | 62 | The system is production-oriented, not a prototype. |
+| 63 | The last active System Admin cannot be deactivated or assigned another role. |
+| 64 | For a customer return, the quantity cannot exceed the total sold for the same drug and batch on the invoice minus prior returns. |
+| 65 | New selling prices, purchase unit costs, and fixed discounts accept up to two decimal places. Historical prices and issued invoices are not rewritten. |
+| 66 | The sales report subtracts each discount once in its net total. |
 
 ---
 
@@ -1824,7 +1831,7 @@ The following are explicitly **outside** the current system scope:
 
 ## 60. Open Technical Decisions
 
-Business requirements are finalized. The following technical decisions will be made during the architecture phase based on system requirements:
+The following list records architecture planning topics, not open business requirements or the current API contract. For implemented response formats, pagination, and runtime behavior, see the [API Guide](api.md).
 
 | Area | Decision Needed |
 |---|---|
