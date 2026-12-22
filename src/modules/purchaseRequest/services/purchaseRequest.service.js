@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { ROLES } from "../../../constants/roles.js";
+import { LOCATION_TYPES } from "../../../constants/stockMovement.js";
 import { PURCHASE_REQUEST_STATUSES } from "../../../constants/purchaseRequest.js";
 import { AppError } from "../../../utils/appError.js";
 import { canAccessWarehouse } from "../../../utils/scope.js";
@@ -48,8 +49,8 @@ export const buildPurchaseRequestScopeFilter = (actor) => {
   return { warehouseId: { $in: actor.warehouseIds } };
 };
 
-const getPurchaseRequestOrThrow = async (id) => {
-  const request = await purchaseRequestRepository.findPurchaseRequestById(id);
+const getPurchaseRequestOrThrow = async (id, session) => {
+  const request = await purchaseRequestRepository.findPurchaseRequestById(id, session);
 
   if (!request) {
     throw new AppError(
@@ -154,8 +155,13 @@ const approveAndCreateOrder = async (requestId, approvedItems, actor, session) =
       approvedBy: actor._id,
       approvedAt: new Date(),
     },
+    PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL,
     session,
   );
+
+  if (!updated) {
+    throw new AppError("Purchase request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   const order = await createPurchaseOrderFromRequest(updated, actor, session);
 
@@ -269,23 +275,23 @@ export const getPurchaseRequestById = async (actor, id) => {
 };
 
 export const approvePurchaseRequest = async (actor, id, payload) => {
-  const request = await getPurchaseRequestOrThrow(id);
-
-  if (!canAccessWarehouse(actor, String(request.warehouseId))) {
-    throw new AppError("You cannot approve this purchase request.", 403, "FORBIDDEN");
-  }
-
-  if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError("Only pending requests can be approved.", 400, "INVALID_STATUS");
-  }
-
-  const approvedItems = buildApprovedItems(request.items, payload.items);
   const session = await mongoose.startSession();
 
   try {
     let result;
 
     await session.withTransaction(async () => {
+      const request = await getPurchaseRequestOrThrow(id, session);
+
+      if (!canAccessWarehouse(actor, String(request.warehouseId))) {
+        throw new AppError("You cannot approve this purchase request.", 403, "FORBIDDEN");
+      }
+
+      if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
+        throw new AppError("Only pending requests can be approved.", 409, "INVALID_STATUS");
+      }
+
+      const approvedItems = buildApprovedItems(request.items, payload.items);
       result = await approveAndCreateOrder(id, approvedItems, actor, session);
     });
 
@@ -293,6 +299,7 @@ export const approvePurchaseRequest = async (actor, id, payload) => {
       action: AUDIT_ACTIONS.PURCHASE_REQUEST_APPROVE,
       entityType: "PurchaseRequest",
       entityId: String(id),
+      locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.request.warehouseId }],
     });
 
     if (result?.request) {
@@ -317,7 +324,7 @@ export const rejectPurchaseRequest = async (actor, id, payload) => {
   }
 
   if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError("Only pending requests can be rejected.", 400, "INVALID_STATUS");
+    throw new AppError("Only pending requests can be rejected.", 409, "INVALID_STATUS");
   }
 
   const updated = await purchaseRequestRepository.updatePurchaseRequestById(id, {
@@ -325,12 +332,17 @@ export const rejectPurchaseRequest = async (actor, id, payload) => {
     rejectionReason: payload.rejectionReason,
     approvedBy: actor._id,
     approvedAt: new Date(),
-  });
+  }, request.status);
+
+  if (!updated) {
+    throw new AppError("Purchase request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   await recordAuditLog(actor, {
     action: AUDIT_ACTIONS.PURCHASE_REQUEST_REJECT,
     entityType: "PurchaseRequest",
     entityId: String(id),
+    locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: updated.warehouseId }],
   });
 
   await notifyPurchaseRequestUpdate({
@@ -350,14 +362,18 @@ export const cancelPurchaseRequest = async (actor, id) => {
   }
 
   if (request.status !== PURCHASE_REQUEST_STATUSES.PENDING_APPROVAL) {
-    throw new AppError("Only pending requests can be cancelled.", 400, "INVALID_STATUS");
+    throw new AppError("Only pending requests can be cancelled.", 409, "INVALID_STATUS");
   }
 
   const updated = await purchaseRequestRepository.updatePurchaseRequestById(id, {
     status: PURCHASE_REQUEST_STATUSES.CANCELLED,
     cancelledBy: actor._id,
     cancelledAt: new Date(),
-  });
+  }, request.status);
+
+  if (!updated) {
+    throw new AppError("Purchase request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   return toPublic(updated);
 };

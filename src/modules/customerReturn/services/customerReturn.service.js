@@ -45,9 +45,9 @@ const getInvoiceLineMap = (invoice) => {
   return map;
 };
 
-const getReturnedMap = async (salesInvoiceId) => {
+const getReturnedMap = async (salesInvoiceId, session) => {
   const rows =
-    await customerReturnRepository.sumReturnedQuantitiesByInvoice(salesInvoiceId);
+    await customerReturnRepository.sumReturnedQuantitiesByInvoice(salesInvoiceId, session);
 
   return new Map(
     rows.map((row) => [
@@ -58,65 +58,71 @@ const getReturnedMap = async (salesInvoiceId) => {
 };
 
 export const createCustomerReturn = async (actor, payload) => {
-  const invoice = await salesInvoiceRepository.findSalesInvoiceById(
-    payload.salesInvoiceId,
-  );
-
-  if (!invoice) {
-    throw new AppError("Sales invoice was not found.", 404, "SALES_INVOICE_NOT_FOUND");
-  }
-
-  if (!canAccessPharmacy(actor, String(invoice.pharmacyId))) {
-    throw new AppError("You cannot return for this pharmacy.", 403, "FORBIDDEN");
-  }
-
-  const invoiceLineMap = getInvoiceLineMap(invoice);
-  const returnedMap = await getReturnedMap(String(invoice._id));
-  const incomingMap = new Map();
-
-  for (const item of payload.items) {
-    const batch = await batchRepository.findBatchById(item.batchId);
-
-    if (!batch || !batch.isActive) {
-      throw new AppError("Batch was not found or is inactive.", 400, "INVALID_BATCH");
-    }
-
-    if (String(batch.drugId) !== String(item.drugId)) {
-      throw new AppError("Batch does not belong to this drug.", 400, "BATCH_DRUG_MISMATCH");
-    }
-
-    const key = `${String(item.drugId)}:${String(item.batchId)}`;
-
-    if (!invoiceLineMap.has(key)) {
-      throw new AppError(
-        "Item was not sold on this invoice.",
-        400,
-        "ITEM_NOT_ON_INVOICE",
-      );
-    }
-
-    incomingMap.set(key, (incomingMap.get(key) ?? 0) + item.quantity);
-  }
-
-  for (const [key, incomingQty] of incomingMap) {
-    const soldQty = invoiceLineMap.get(key);
-    const alreadyReturned = returnedMap.get(key) ?? 0;
-
-    if (alreadyReturned + incomingQty > soldQty) {
-      throw new AppError(
-        "Return quantity exceeds sold quantity.",
-        400,
-        "EXCEEDS_SOLD_QUANTITY",
-      );
-    }
-  }
-
   const session = await mongoose.startSession();
 
   try {
     let customerReturn;
 
     await session.withTransaction(async () => {
+      const invoice = await salesInvoiceRepository.findSalesInvoiceById(
+        payload.salesInvoiceId,
+        session,
+      );
+
+      if (!invoice) {
+        throw new AppError("Sales invoice was not found.", 404, "SALES_INVOICE_NOT_FOUND");
+      }
+
+      if (!canAccessPharmacy(actor, String(invoice.pharmacyId))) {
+        throw new AppError("You cannot return for this pharmacy.", 403, "FORBIDDEN");
+      }
+
+      const reservation = await salesInvoiceRepository.lockReturnCapacity(invoice._id, session);
+      if (reservation.matchedCount !== 1) {
+        throw new AppError("Sales invoice is no longer available.", 409, "INVALID_STATUS");
+      }
+
+      const invoiceLineMap = getInvoiceLineMap(invoice);
+      const returnedMap = await getReturnedMap(String(invoice._id), session);
+      const incomingMap = new Map();
+
+      for (const item of payload.items) {
+        const batch = await batchRepository.findBatchById(item.batchId, session);
+
+        if (!batch || !batch.isActive) {
+          throw new AppError("Batch was not found or is inactive.", 400, "INVALID_BATCH");
+        }
+
+        if (String(batch.drugId) !== String(item.drugId)) {
+          throw new AppError("Batch does not belong to this drug.", 400, "BATCH_DRUG_MISMATCH");
+        }
+
+        const key = `${String(item.drugId)}:${String(item.batchId)}`;
+
+        if (!invoiceLineMap.has(key)) {
+          throw new AppError(
+            "Item was not sold on this invoice.",
+            400,
+            "ITEM_NOT_ON_INVOICE",
+          );
+        }
+
+        incomingMap.set(key, (incomingMap.get(key) ?? 0) + item.quantity);
+      }
+
+      for (const [key, incomingQty] of incomingMap) {
+        const soldQty = invoiceLineMap.get(key);
+        const alreadyReturned = returnedMap.get(key) ?? 0;
+
+        if (alreadyReturned + incomingQty > soldQty) {
+          throw new AppError(
+            "Return quantity exceeds sold quantity.",
+            409,
+            "EXCEEDS_SOLD_QUANTITY",
+          );
+        }
+      }
+
       const returnNumber = await generateReturnNumber();
       const reference = `customerReturn:${returnNumber}`;
 

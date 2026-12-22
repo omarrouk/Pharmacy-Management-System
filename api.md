@@ -667,7 +667,11 @@ Statuses: `PENDING_APPROVAL` → `APPROVED` | `REJECTED` | `CANCELLED`
 | Send | `POST` | `/api/v1/shipments/:id/send` |
 | Receive | `POST` | `/api/v1/shipments/:id/receive` |
 
-Statuses: `PREPARED` → `SENT` → `PARTIALLY_RECEIVED` | `RECEIVED`
+Statuses: `PREPARED` → `SENT` → `PARTIALLY_RECEIVED` | `RECEIVED`.
+
+For shipment and pharmacy-return receiving, send `receivedQuantity` for **this installment**, not the running total. Include each drug/batch once; use zero for an item that did not arrive in this installment. The response shows the running `receivedQuantity` and remaining `shortageQuantity` for each item. For 100 units sent, requests for 60 and then 20 post 60 and 20 units to inventory; the record shows 80 received and 20 remaining.
+
+An installment beyond the current remaining quantity, or an attempt to receive a closed shipment/return again, returns `409` and does not post stock. Two equal partial installments can both be valid while quantity remains. Do not automatically resend a partial receive after a connection failure; check the updated receipt or stock movement history first. The API does not accept a separate installment ID.
 
 ### Purchasing
 
@@ -710,7 +714,9 @@ Approve:
 }
 ```
 
-PO statuses: `OPEN` → `PARTIALLY_RECEIVED` → `RECEIVED`
+PO statuses: `OPEN` → `PARTIALLY_RECEIVED` → `RECEIVED`.
+
+Each receipt uses a distinct `invoiceNumber`. The API rejects a number already recorded, a receipt beyond the current remaining quantity, or a receipt for a closed order with `409`, without posting stock.
 
 ### Sales
 
@@ -758,6 +764,8 @@ Report filters (when relevant): `from`, `to`, `pharmacyId`, `warehouseId`, `loca
 Notification types: `LOW_STOCK`, `NEAR_EXPIRY`, `EXPIRED`, `SUPPLY_REQUEST`, `SHIPMENT`, `PURCHASE_REQUEST`
 
 ### Audit logs (read + Excel export)
+
+System Admin sees all audit records. A Pharmacy Admin, Pharmacy Manager, or Warehouse Manager only sees audit records for their linked locations. Both linked parties can see a transfer. Unlocated/general audit records are System Admin only. The same scope applies to the list, detail, and Excel export; an out-of-scope detail returns `404`.
 
 | Request name | Method | Path |
 |---|---|---|
@@ -814,3 +822,14 @@ Build a Postman collection from this file with:
    - password: `Admin12345`
 9. Do not invent endpoints not listed here
 10. Prefer the MASTER END-TO-END TEST FLOW as the primary documentation path
+
+
+## Local integration tests
+
+`npm test` runs the standard tests. To include the workflow tests, use a disposable local MongoDB replica set and set `PHARMACY_TEST_MONGO_URI` to its loopback URI, without a database name. For example:
+
+```sh
+PHARMACY_TEST_MONGO_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' npm test
+```
+
+Repeat with `NODE_ENV=production` to check the production-mode application against the same kind of disposable database. The integration suite creates and drops a new test database for each run. This variable is for tests only; the deployed service does not read it.

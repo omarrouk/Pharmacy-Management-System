@@ -22,7 +22,7 @@ export const countCustomerReturnsWithPrefix = (prefix) =>
     returnNumber: { $regex: `^${prefix}` },
   });
 
-export const sumReturnedQuantitiesByInvoice = (salesInvoiceId) =>
+export const sumReturnedQuantitiesByInvoice = (salesInvoiceId, session) =>
   CustomerReturn.aggregate([
     {
       $match: {
@@ -39,4 +39,4 @@ export const sumReturnedQuantitiesByInvoice = (salesInvoiceId) =>
         totalReturned: { $sum: "$items.quantity" },
       },
     },
-  ]);
+  ], { session });

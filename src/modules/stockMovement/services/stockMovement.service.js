@@ -98,7 +98,12 @@ const assertBatchMatchesDrug = async (drugId, batchId, session) => {
   }
 };
 
-export const applyStockMovement = async (payload, actor, session) => {
+export const applyStockMovement = async (
+  payload,
+  actor,
+  session,
+  { scopedTransfer = false, insufficientStockStatus = 400 } = {},
+) => {
   const {
     movementType,
     direction,
@@ -138,7 +143,7 @@ export const applyStockMovement = async (payload, actor, session) => {
     );
 
     if (!inventory) {
-      throw new AppError("Insufficient stock.", 400, "INSUFFICIENT_STOCK");
+      throw new AppError("Insufficient stock.", insufficientStockStatus, "INSUFFICIENT_STOCK");
     }
   } else {
     throw new AppError("Invalid movement direction.", 400, "INVALID_DIRECTION");
@@ -173,6 +178,12 @@ export const applyStockMovement = async (payload, actor, session) => {
       action: AUDIT_ACTIONS.STOCK_MOVEMENT,
       entityType: "StockMovement",
       entityId: String(movement._id),
+      locations: [
+        { type: locationType, id: locationId },
+        ...(scopedTransfer && counterpartyLocationType && counterpartyLocationId
+          ? [{ type: counterpartyLocationType, id: counterpartyLocationId }]
+          : []),
+      ],
       metadata: {
         movementType,
         direction,

@@ -8,7 +8,10 @@ export const createSalesInvoice = (data, session) => {
   return SalesInvoice.create(data);
 };
 
-export const findSalesInvoiceById = (id) => SalesInvoice.findById(id);
+export const findSalesInvoiceById = (id, session) => SalesInvoice.findById(id, null, { session });
+
+export const lockReturnCapacity = (id, session) =>
+  SalesInvoice.updateOne({ _id: id }, { $inc: { returnRevision: 1 } }, { session, timestamps: false });
 
 export const findSalesInvoiceByNumber = (invoiceNumber) =>
   SalesInvoice.findOne({ invoiceNumber });

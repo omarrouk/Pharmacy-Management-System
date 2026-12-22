@@ -234,6 +234,7 @@ export const createSalesInvoice = async (actor, payload) => {
       action: AUDIT_ACTIONS.SALES_INVOICE_CREATE,
       entityType: "SalesInvoice",
       entityId: String(invoice._id),
+      locations: [{ type: LOCATION_TYPES.PHARMACY, id: invoice.pharmacyId }],
       metadata: { invoiceNumber: invoice.invoiceNumber },
     });
 

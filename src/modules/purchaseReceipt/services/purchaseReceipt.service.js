@@ -99,7 +99,7 @@ const validateReceiptAgainstOrder = (order, receiptItems) => {
     if (incomingQty > remaining) {
       throw new AppError(
         "Received quantity exceeds remaining ordered quantity.",
-        400,
+        409,
         "EXCEEDS_ORDERED_QUANTITY",
       );
     }
@@ -107,49 +107,52 @@ const validateReceiptAgainstOrder = (order, receiptItems) => {
 };
 
 export const receivePurchase = async (actor, payload) => {
-  const order = await getPurchaseOrderOrThrow(payload.purchaseOrderId);
-
-  if (!canAccessWarehouse(actor, String(order.warehouseId))) {
-    throw new AppError("You cannot receive for this warehouse.", 403, "FORBIDDEN");
-  }
-
-  if (
-    order.status !== PURCHASE_ORDER_STATUSES.OPEN &&
-    order.status !== PURCHASE_ORDER_STATUSES.PARTIALLY_RECEIVED
-  ) {
-    throw new AppError(
-      "Purchase order is not open for receiving.",
-      400,
-      "INVALID_ORDER_STATUS",
-    );
-  }
-
-  const existingInvoice =
-    await purchaseReceiptRepository.findPurchaseReceiptByInvoiceNumber(
-      payload.invoiceNumber,
-    );
-
-  if (existingInvoice) {
-    throw new AppError("Invoice number is already in use.", 409, "INVOICE_IN_USE");
-  }
-
-  for (const item of payload.items) {
-    const drug = await drugRepository.findDrugById(item.drugId);
-
-    if (!drug || !drug.isActive) {
-      throw new AppError("Drug was not found or is inactive.", 400, "INVALID_DRUG");
-    }
-  }
-
-  validateReceiptAgainstOrder(order, payload.items);
-
-  const supplier = await getSupplierById(String(order.supplierId));
   const session = await mongoose.startSession();
 
   try {
     let result;
 
     await session.withTransaction(async () => {
+      const order = await getPurchaseOrderOrThrow(payload.purchaseOrderId, session);
+
+      if (!canAccessWarehouse(actor, String(order.warehouseId))) {
+        throw new AppError("You cannot receive for this warehouse.", 403, "FORBIDDEN");
+      }
+
+      const existingInvoice =
+        await purchaseReceiptRepository.findPurchaseReceiptByInvoiceNumber(
+          payload.invoiceNumber,
+          session,
+        );
+
+      if (existingInvoice) {
+        throw new AppError("Invoice number is already in use.", 409, "INVOICE_IN_USE");
+      }
+
+      if (
+        order.status !== PURCHASE_ORDER_STATUSES.OPEN &&
+        order.status !== PURCHASE_ORDER_STATUSES.PARTIALLY_RECEIVED
+      ) {
+        throw new AppError(
+          "Purchase order is not open for receiving.",
+          409,
+          "INVALID_ORDER_STATUS",
+        );
+      }
+
+      for (const item of payload.items) {
+        const drug = await drugRepository.findDrugById(item.drugId, session);
+
+        if (!drug || !drug.isActive) {
+          throw new AppError("Drug was not found or is inactive.", 400, "INVALID_DRUG");
+        }
+      }
+
+      validateReceiptAgainstOrder(order, payload.items);
+
+      const supplier = await getSupplierById(String(order.supplierId));
+      await updateOrderAfterReceipt(order, payload.items, session);
+
       const receiptItems = [];
 
       for (const item of payload.items) {
@@ -218,8 +221,6 @@ export const receivePurchase = async (actor, payload) => {
         session,
       );
 
-      await updateOrderAfterReceipt(order, receiptItems, session);
-
       result = {
         receipt: toPublic(receipt),
         invoice: toPublic(invoice),
@@ -230,10 +231,16 @@ export const receivePurchase = async (actor, payload) => {
       action: AUDIT_ACTIONS.PURCHASE_RECEIVE,
       entityType: "PurchaseReceipt",
       entityId: String(result.receipt.id),
+      locations: [{ type: LOCATION_TYPES.WAREHOUSE, id: result.receipt.warehouseId }],
       metadata: { invoiceNumber: payload.invoiceNumber },
     });
 
     return result;
+  } catch (error) {
+    if (error.code === 11000 && error.keyPattern?.invoiceNumber) {
+      throw new AppError("Invoice number is already in use.", 409, "INVOICE_IN_USE");
+    }
+    throw error;
   } finally {
     await session.endSession();
   }

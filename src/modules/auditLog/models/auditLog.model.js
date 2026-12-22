@@ -1,4 +1,10 @@
 import mongoose from "mongoose";
+import { LOCATION_TYPES } from "../../../constants/stockMovement.js";
+
+const locationSchema = new mongoose.Schema({
+  type: { type: String, enum: Object.values(LOCATION_TYPES), required: true },
+  id: { type: mongoose.Schema.Types.ObjectId, required: true },
+}, { _id: false });
 
 const auditLogSchema = new mongoose.Schema(
   {
@@ -22,6 +28,7 @@ const auditLogSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    locations: { type: [locationSchema], default: undefined },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
       default: {},
@@ -30,6 +37,7 @@ const auditLogSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+auditLogSchema.index({ "locations.type": 1, "locations.id": 1, createdAt: -1 });
 auditLogSchema.index({ userId: 1, createdAt: -1 });
 auditLogSchema.index({ action: 1, createdAt: -1 });
 auditLogSchema.index({ entityType: 1, entityId: 1, createdAt: -1 });
@@ -44,6 +52,7 @@ auditLogSchema.set("toJSON", {
     ret.userId = String(ret.userId);
     delete ret._id;
     delete ret.__v;
+    delete ret.locations;
     return ret;
   },
 });

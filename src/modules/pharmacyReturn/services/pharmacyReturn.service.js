@@ -7,6 +7,7 @@ import {
   MOVEMENT_TYPES,
 } from "../../../constants/stockMovement.js";
 import { AppError } from "../../../utils/appError.js";
+import { combineTransferItems, planTransferReceipt } from "../../../utils/transferReceipt.js";
 import { canAccessPharmacy, canAccessWarehouse } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
 import * as drugRepository from "../../drug/repositories/drug.repository.js";
@@ -50,8 +51,8 @@ export const buildPharmacyReturnScopeFilter = (actor) => {
   return { $or: or };
 };
 
-const getPharmacyReturnOrThrow = async (id) => {
-  const pharmacyReturn = await pharmacyReturnRepository.findPharmacyReturnById(id);
+const getPharmacyReturnOrThrow = async (id, session) => {
+  const pharmacyReturn = await pharmacyReturnRepository.findPharmacyReturnById(id, session);
 
   if (!pharmacyReturn) {
     throw new AppError("Pharmacy return was not found.", 404, "PHARMACY_RETURN_NOT_FOUND");
@@ -138,13 +139,7 @@ export const createPharmacyReturn = async (actor, payload) => {
     warehouseId,
     status: PHARMACY_RETURN_STATUSES.PREPARED,
     reason: payload.reason,
-    items: payload.items.map((item) => ({
-      drugId: item.drugId,
-      batchId: item.batchId,
-      sentQuantity: item.sentQuantity,
-      receivedQuantity: 0,
-      shortageQuantity: 0,
-    })),
+    items: combineTransferItems(payload.items),
     createdBy: actor._id,
   });
 
@@ -181,23 +176,23 @@ export const getPharmacyReturnById = async (actor, id) => {
 };
 
 export const sendPharmacyReturn = async (actor, id) => {
-  const pharmacyReturn = await getPharmacyReturnOrThrow(id);
-
-  if (!canAccessPharmacy(actor, String(pharmacyReturn.pharmacyId))) {
-    throw new AppError("You cannot send this pharmacy return.", 403, "FORBIDDEN");
-  }
-
-  if (pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.PREPARED) {
-    throw new AppError("Only prepared returns can be sent.", 400, "INVALID_STATUS");
-  }
-
-  const reference = `pharmacyReturn:${String(pharmacyReturn._id)}`;
   const session = await mongoose.startSession();
 
   try {
     let updated;
 
     await session.withTransaction(async () => {
+      const pharmacyReturn = await getPharmacyReturnOrThrow(id, session);
+
+      if (!canAccessPharmacy(actor, String(pharmacyReturn.pharmacyId))) {
+        throw new AppError("You cannot send this pharmacy return.", 403, "FORBIDDEN");
+      }
+
+      if (pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.PREPARED) {
+        throw new AppError("Only prepared returns can be sent.", 409, "INVALID_STATUS");
+      }
+
+      const reference = `pharmacyReturn:${String(pharmacyReturn._id)}`;
       for (const item of pharmacyReturn.items) {
         await applyStockMovement(
           {
@@ -215,6 +210,7 @@ export const sendPharmacyReturn = async (actor, id) => {
           },
           actor,
           session,
+          { scopedTransfer: true, insufficientStockStatus: 409 },
         );
       }
 
@@ -226,7 +222,12 @@ export const sendPharmacyReturn = async (actor, id) => {
           sentAt: new Date(),
         },
         session,
+        pharmacyReturn.status,
       );
+
+      if (!updated) {
+        throw new AppError("The record is no longer prepared.", 409, "INVALID_STATUS");
+      }
     });
 
     return toPublic(updated);
@@ -236,75 +237,34 @@ export const sendPharmacyReturn = async (actor, id) => {
 };
 
 export const receivePharmacyReturn = async (actor, id, payload) => {
-  const pharmacyReturn = await getPharmacyReturnOrThrow(id);
-
-  if (!canAccessWarehouse(actor, String(pharmacyReturn.warehouseId))) {
-    throw new AppError("You cannot receive this pharmacy return.", 403, "FORBIDDEN");
-  }
-
-  if (
-    pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.SENT &&
-    pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.PARTIALLY_RECEIVED
-  ) {
-    throw new AppError(
-      "Only sent or partially received returns can be received.",
-      400,
-      "INVALID_STATUS",
-    );
-  }
-
-  const itemMap = new Map(
-    pharmacyReturn.items.map((item) => [
-      `${String(item.drugId)}:${String(item.batchId)}`,
-      item,
-    ]),
-  );
-
-  const receiveMap = new Map(
-    payload.items.map((item) => [
-      `${String(item.drugId)}:${String(item.batchId)}`,
-      item.receivedQuantity,
-    ]),
-  );
-
-  if (receiveMap.size !== itemMap.size) {
-    throw new AppError("Received items must match all return items.", 400, "ITEM_MISMATCH");
-  }
-
-  const updatedItems = pharmacyReturn.items.map((item) => {
-    const key = `${String(item.drugId)}:${String(item.batchId)}`;
-    const receivedQuantity = receiveMap.get(key);
-
-    if (receivedQuantity === undefined) {
-      throw new AppError("Missing received quantity for a return item.", 400, "ITEM_MISMATCH");
-    }
-
-    if (receivedQuantity > item.sentQuantity) {
-      throw new AppError(
-        "Received quantity cannot exceed sent quantity.",
-        400,
-        "INVALID_RECEIVED_QUANTITY",
-      );
-    }
-
-    return {
-      drugId: item.drugId,
-      batchId: item.batchId,
-      sentQuantity: item.sentQuantity,
-      receivedQuantity,
-      shortageQuantity: item.sentQuantity - receivedQuantity,
-    };
-  });
-
-  const reference = `pharmacyReturn:${String(pharmacyReturn._id)}`;
   const session = await mongoose.startSession();
 
   try {
     let updated;
 
     await session.withTransaction(async () => {
-      for (const item of updatedItems) {
-        if (item.receivedQuantity <= 0) {
+      const pharmacyReturn = await getPharmacyReturnOrThrow(id, session);
+
+      if (!canAccessWarehouse(actor, String(pharmacyReturn.warehouseId))) {
+        throw new AppError("You cannot receive this pharmacy return.", 403, "FORBIDDEN");
+      }
+
+      if (
+        pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.SENT &&
+        pharmacyReturn.status !== PHARMACY_RETURN_STATUSES.PARTIALLY_RECEIVED
+      ) {
+        throw new AppError(
+          "Only sent or partially received returns can be received.",
+          409,
+          "INVALID_STATUS",
+        );
+      }
+
+      const reference = `pharmacyReturn:${String(pharmacyReturn._id)}`;
+      const receipt = planTransferReceipt(pharmacyReturn.items, payload.items);
+
+      for (const { item, quantity } of receipt) {
+        if (quantity === 0) {
           continue;
         }
 
@@ -314,7 +274,7 @@ export const receivePharmacyReturn = async (actor, id, payload) => {
             direction: MOVEMENT_DIRECTIONS.IN,
             drugId: String(item.drugId),
             batchId: String(item.batchId),
-            quantity: item.receivedQuantity,
+            quantity,
             locationType: LOCATION_TYPES.WAREHOUSE,
             locationId: String(pharmacyReturn.warehouseId),
             counterpartyLocationType: LOCATION_TYPES.PHARMACY,
@@ -324,9 +284,11 @@ export const receivePharmacyReturn = async (actor, id, payload) => {
           },
           actor,
           session,
+          { scopedTransfer: true },
         );
       }
 
+      const updatedItems = receipt.map(({ item }) => item);
       const fullyReceived = updatedItems.every(
         (item) => item.receivedQuantity === item.sentQuantity,
       );
@@ -342,7 +304,12 @@ export const receivePharmacyReturn = async (actor, id, payload) => {
           receivedAt: new Date(),
         },
         session,
+        pharmacyReturn.status,
       );
+
+      if (!updated) {
+        throw new AppError("The record is no longer available for receipt.", 409, "INVALID_STATUS");
+      }
     });
 
     return toPublic(updated);

@@ -2,7 +2,7 @@ import * as auditLogRepository from "../repositories/auditLog.repository.js";
 
 export const recordAuditLog = async (
   actor,
-  { action, entityType = "", entityId = "", metadata = {} },
+  { action, entityType = "", entityId = "", metadata = {}, locations },
   session,
 ) => {
   if (!actor?._id) {
@@ -16,6 +16,7 @@ export const recordAuditLog = async (
       entityType,
       entityId: entityId ? String(entityId) : "",
       metadata,
+      locations,
     },
     session,
   );

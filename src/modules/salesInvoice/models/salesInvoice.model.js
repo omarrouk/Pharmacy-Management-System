@@ -104,6 +104,7 @@ const salesInvoiceSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    returnRevision: { type: Number },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -135,6 +136,7 @@ salesInvoiceSchema.set("toJSON", {
 
     delete ret._id;
     delete ret.__v;
+    delete ret.returnRevision;
     return ret;
   },
 });

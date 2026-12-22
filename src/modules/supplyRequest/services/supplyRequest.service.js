@@ -84,8 +84,8 @@ export const buildSupplyRequestScopeFilter = (actor) => {
   return { $or: or };
 };
 
-const getSupplyRequestOrThrow = async (id) => {
-  const request = await supplyRequestRepository.findSupplyRequestById(id);
+const getSupplyRequestOrThrow = async (id, session) => {
+  const request = await supplyRequestRepository.findSupplyRequestById(id, session);
 
   if (!request) {
     throw new AppError(
@@ -247,7 +247,7 @@ export const approveSupplyRequest = async (actor, id, payload) => {
   if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
     throw new AppError(
       "Only pending requests can be approved.",
-      400,
+      409,
       "INVALID_STATUS",
     );
   }
@@ -324,12 +324,20 @@ export const approveSupplyRequest = async (actor, id, payload) => {
     items: updatedItems,
     approvedBy: actor._id,
     approvedAt: new Date(),
-  });
+  }, request.status);
+
+  if (!updated) {
+    throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   await recordAuditLog(actor, {
     action: AUDIT_ACTIONS.SUPPLY_REQUEST_APPROVE,
     entityType: "SupplyRequest",
     entityId: String(id),
+    locations: [
+      { type: updated.sourceType, id: updated.sourceId },
+      { type: updated.destinationType, id: updated.destinationId },
+    ],
   });
 
   await notifySupplyRequestUpdate({
@@ -355,7 +363,7 @@ export const rejectSupplyRequest = async (actor, id, payload) => {
   if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
     throw new AppError(
       "Only pending requests can be rejected.",
-      400,
+      409,
       "INVALID_STATUS",
     );
   }
@@ -365,12 +373,20 @@ export const rejectSupplyRequest = async (actor, id, payload) => {
     rejectionReason: payload.rejectionReason,
     approvedBy: actor._id,
     approvedAt: new Date(),
-  });
+  }, request.status);
+
+  if (!updated) {
+    throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   await recordAuditLog(actor, {
     action: AUDIT_ACTIONS.SUPPLY_REQUEST_REJECT,
     entityType: "SupplyRequest",
     entityId: String(id),
+    locations: [
+      { type: updated.sourceType, id: updated.sourceId },
+      { type: updated.destinationType, id: updated.destinationId },
+    ],
   });
 
   await notifySupplyRequestUpdate({
@@ -398,7 +414,7 @@ export const cancelSupplyRequest = async (actor, id) => {
   if (request.status !== SUPPLY_REQUEST_STATUSES.PENDING_APPROVAL) {
     throw new AppError(
       "Only pending requests can be cancelled.",
-      400,
+      409,
       "INVALID_STATUS",
     );
   }
@@ -407,18 +423,22 @@ export const cancelSupplyRequest = async (actor, id) => {
     status: SUPPLY_REQUEST_STATUSES.CANCELLED,
     cancelledBy: actor._id,
     cancelledAt: new Date(),
-  });
+  }, request.status);
+
+  if (!updated) {
+    throw new AppError("Supply request is no longer pending.", 409, "INVALID_STATUS");
+  }
 
   return toPublic(updated);
 };
 
-export const assertApprovedSupplyRequest = async (id) => {
-  const request = await getSupplyRequestOrThrow(id);
+export const assertApprovedSupplyRequest = async (id, session) => {
+  const request = await getSupplyRequestOrThrow(id, session);
 
   if (request.status !== SUPPLY_REQUEST_STATUSES.APPROVED) {
     throw new AppError(
       "Supply request must be approved before creating a shipment.",
-      400,
+      409,
       "SUPPLY_REQUEST_NOT_APPROVED",
     );
   }

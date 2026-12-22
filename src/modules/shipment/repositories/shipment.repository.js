@@ -9,7 +9,7 @@ export const createShipment = (data, session) => {
   return Shipment.create(data);
 };
 
-export const findShipmentById = (id) => Shipment.findById(id);
+export const findShipmentById = (id, session) => Shipment.findById(id, null, { session });
 
 export const listShipments = ({
   filter = {},
@@ -20,14 +20,14 @@ export const listShipments = ({
 
 export const countShipments = (filter = {}) => Shipment.countDocuments(filter);
 
-export const updateShipmentById = (id, data, session) =>
-  Shipment.findByIdAndUpdate(id, data, {
+export const updateShipmentById = (id, data, session, expectedStatus) =>
+  Shipment.findOneAndUpdate({ _id: id, status: expectedStatus }, data, {
     returnDocument: "after",
     runValidators: true,
     session,
   });
 
-export const sumCommittedQuantitiesBySupplyRequest = (supplyRequestId) =>
+export const sumCommittedQuantitiesBySupplyRequest = (supplyRequestId, session) =>
   Shipment.aggregate([
     {
       $match: {
@@ -42,4 +42,4 @@ export const sumCommittedQuantitiesBySupplyRequest = (supplyRequestId) =>
         totalCommitted: { $sum: "$items.sentQuantity" },
       },
     },
-  ]);
+  ], { session });

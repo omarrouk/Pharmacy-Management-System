@@ -8,7 +8,7 @@ export const createPurchaseRequest = (data, session) => {
   return PurchaseRequest.create(data);
 };
 
-export const findPurchaseRequestById = (id) => PurchaseRequest.findById(id);
+export const findPurchaseRequestById = (id, session) => PurchaseRequest.findById(id, null, { session });
 
 export const listPurchaseRequests = ({
   filter = {},
@@ -20,8 +20,8 @@ export const listPurchaseRequests = ({
 export const countPurchaseRequests = (filter = {}) =>
   PurchaseRequest.countDocuments(filter);
 
-export const updatePurchaseRequestById = (id, data, session) =>
-  PurchaseRequest.findByIdAndUpdate(id, data, {
+export const updatePurchaseRequestById = (id, data, expectedStatus, session) =>
+  PurchaseRequest.findOneAndUpdate({ _id: id, status: expectedStatus }, data, {
     returnDocument: "after",
     runValidators: true,
     session,

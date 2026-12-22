@@ -84,6 +84,7 @@ const supplyRequestSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    shipmentRevision: { type: Number },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -142,6 +143,7 @@ supplyRequestSchema.set("toJSON", {
     ret.items = ret.items.map(stringifyItem);
     delete ret._id;
     delete ret.__v;
+    delete ret.shipmentRevision;
     return ret;
   },
 });

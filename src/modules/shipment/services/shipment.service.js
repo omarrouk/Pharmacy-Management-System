@@ -4,9 +4,11 @@ import { LOCATION_TYPES, MOVEMENT_DIRECTIONS, MOVEMENT_TYPES } from "../../../co
 import { SUPPLY_REQUEST_TYPES } from "../../../constants/supplyRequest.js";
 import { ROLES } from "../../../constants/roles.js";
 import { AppError } from "../../../utils/appError.js";
+import { combineTransferItems, planTransferReceipt } from "../../../utils/transferReceipt.js";
 import { canAccessLocation } from "../../../utils/scope.js";
 import * as batchRepository from "../../batch/repositories/batch.repository.js";
 import { applyStockMovement } from "../../stockMovement/services/stockMovement.service.js";
+import { lockShipmentCapacity } from "../../supplyRequest/repositories/supplyRequest.repository.js";
 import { assertApprovedSupplyRequest } from "../../supplyRequest/services/supplyRequest.service.js";
 import * as shipmentRepository from "../repositories/shipment.repository.js";
 import { recordAuditLog } from "../../auditLog/services/auditLogRecorder.service.js";
@@ -66,8 +68,8 @@ export const buildShipmentScopeFilter = (actor) => {
   return { $or: or };
 };
 
-const getShipmentOrThrow = async (id) => {
-  const shipment = await shipmentRepository.findShipmentById(id);
+const getShipmentOrThrow = async (id, session) => {
+  const shipment = await shipmentRepository.findShipmentById(id, session);
 
   if (!shipment) {
     throw new AppError("Shipment was not found.", 404, "SHIPMENT_NOT_FOUND");
@@ -88,15 +90,15 @@ const getApprovedItemMap = (supplyRequest) => {
   return map;
 };
 
-const getCommittedMap = async (supplyRequestId) => {
+const getCommittedMap = async (supplyRequestId, session) => {
   const rows =
-    await shipmentRepository.sumCommittedQuantitiesBySupplyRequest(supplyRequestId);
+    await shipmentRepository.sumCommittedQuantitiesBySupplyRequest(supplyRequestId, session);
 
   return new Map(rows.map((row) => [String(row._id), row.totalCommitted]));
 };
 
-const assertBatchForDrug = async (drugId, batchId) => {
-  const batch = await batchRepository.findBatchById(batchId);
+const assertBatchForDrug = async (drugId, batchId, session) => {
+  const batch = await batchRepository.findBatchById(batchId, session);
 
   if (!batch || !batch.isActive) {
     throw new AppError("Batch was not found or is inactive.", 400, "INVALID_BATCH");
@@ -124,63 +126,72 @@ const getReceiveMovementType = (shipment) => {
 };
 
 export const createShipment = async (actor, payload) => {
-  const supplyRequest = await assertApprovedSupplyRequest(payload.supplyRequestId);
+  const session = await mongoose.startSession();
 
-  if (!canAccessLocation(actor, supplyRequest.sourceType, String(supplyRequest.sourceId))) {
-    throw new AppError("You cannot create shipments from this source.", 403, "FORBIDDEN");
+  try {
+    let shipment;
+
+    await session.withTransaction(async () => {
+      const supplyRequest = await assertApprovedSupplyRequest(payload.supplyRequestId, session);
+
+      if (!canAccessLocation(actor, supplyRequest.sourceType, String(supplyRequest.sourceId))) {
+        throw new AppError("You cannot create shipments from this source.", 403, "FORBIDDEN");
+      }
+
+      const reservation = await lockShipmentCapacity(supplyRequest._id, supplyRequest.status, session);
+      if (reservation.matchedCount !== 1) {
+        throw new AppError("Supply request is no longer approved.", 409, "SUPPLY_REQUEST_NOT_APPROVED");
+      }
+
+      const approvedMap = getApprovedItemMap(supplyRequest);
+      const committedMap = await getCommittedMap(String(supplyRequest._id), session);
+
+      const newQtyByDrug = new Map();
+
+      for (const item of payload.items) {
+        const drugKey = String(item.drugId);
+
+        if (!approvedMap.has(drugKey)) {
+          throw new AppError(
+            "Drug is not approved on this supply request.",
+            400,
+            "DRUG_NOT_APPROVED",
+          );
+        }
+
+        await assertBatchForDrug(item.drugId, item.batchId, session);
+        newQtyByDrug.set(drugKey, (newQtyByDrug.get(drugKey) ?? 0) + item.sentQuantity);
+      }
+
+      for (const [drugId, newQty] of newQtyByDrug) {
+        const approved = approvedMap.get(drugId);
+        const committed = committedMap.get(drugId) ?? 0;
+
+        if (committed + newQty > approved) {
+          throw new AppError(
+            "Sent quantity exceeds remaining approved quantity for a drug.",
+            409,
+            "EXCEEDS_APPROVED_QUANTITY",
+          );
+        }
+      }
+
+      shipment = await shipmentRepository.createShipment({
+        supplyRequestId: supplyRequest._id,
+        status: SHIPMENT_STATUSES.PREPARED,
+        sourceType: supplyRequest.sourceType,
+        sourceId: supplyRequest.sourceId,
+        destinationType: supplyRequest.destinationType,
+        destinationId: supplyRequest.destinationId,
+        items: combineTransferItems(payload.items),
+        createdBy: actor._id,
+      }, session);
+    });
+
+    return toPublic(shipment);
+  } finally {
+    await session.endSession();
   }
-
-  const approvedMap = getApprovedItemMap(supplyRequest);
-  const committedMap = await getCommittedMap(String(supplyRequest._id));
-
-  const newQtyByDrug = new Map();
-
-  for (const item of payload.items) {
-    const drugKey = String(item.drugId);
-
-    if (!approvedMap.has(drugKey)) {
-      throw new AppError(
-        "Drug is not approved on this supply request.",
-        400,
-        "DRUG_NOT_APPROVED",
-      );
-    }
-
-    await assertBatchForDrug(item.drugId, item.batchId);
-    newQtyByDrug.set(drugKey, (newQtyByDrug.get(drugKey) ?? 0) + item.sentQuantity);
-  }
-
-  for (const [drugId, newQty] of newQtyByDrug) {
-    const approved = approvedMap.get(drugId);
-    const committed = committedMap.get(drugId) ?? 0;
-
-    if (committed + newQty > approved) {
-      throw new AppError(
-        "Sent quantity exceeds remaining approved quantity for a drug.",
-        400,
-        "EXCEEDS_APPROVED_QUANTITY",
-      );
-    }
-  }
-
-  const shipment = await shipmentRepository.createShipment({
-    supplyRequestId: supplyRequest._id,
-    status: SHIPMENT_STATUSES.PREPARED,
-    sourceType: supplyRequest.sourceType,
-    sourceId: supplyRequest.sourceId,
-    destinationType: supplyRequest.destinationType,
-    destinationId: supplyRequest.destinationId,
-    items: payload.items.map((item) => ({
-      drugId: item.drugId,
-      batchId: item.batchId,
-      sentQuantity: item.sentQuantity,
-      receivedQuantity: 0,
-      shortageQuantity: 0,
-    })),
-    createdBy: actor._id,
-  });
-
-  return toPublic(shipment);
 };
 
 export const listShipments = async (
@@ -217,27 +228,28 @@ export const getShipmentById = async (actor, id) => {
 };
 
 export const sendShipment = async (actor, id) => {
-  const shipment = await getShipmentOrThrow(id);
-
-  if (!canAccessLocation(actor, shipment.sourceType, String(shipment.sourceId))) {
-    throw new AppError("You cannot send this shipment.", 403, "FORBIDDEN");
-  }
-
-  if (shipment.status !== SHIPMENT_STATUSES.PREPARED) {
-    throw new AppError("Only prepared shipments can be sent.", 400, "INVALID_STATUS");
-  }
-
-  const supplyRequest = await assertApprovedSupplyRequest(
-    String(shipment.supplyRequestId),
-  );
-  const movementType = getSendMovementType(supplyRequest);
-  const reference = `shipment:${String(shipment._id)}`;
   const session = await mongoose.startSession();
 
   try {
     let updated;
 
     await session.withTransaction(async () => {
+      const shipment = await getShipmentOrThrow(id, session);
+
+      if (!canAccessLocation(actor, shipment.sourceType, String(shipment.sourceId))) {
+        throw new AppError("You cannot send this shipment.", 403, "FORBIDDEN");
+      }
+
+      if (shipment.status !== SHIPMENT_STATUSES.PREPARED) {
+        throw new AppError("Only prepared shipments can be sent.", 409, "INVALID_STATUS");
+      }
+
+      const supplyRequest = await assertApprovedSupplyRequest(
+        String(shipment.supplyRequestId),
+        session,
+      );
+      const movementType = getSendMovementType(supplyRequest);
+      const reference = `shipment:${String(shipment._id)}`;
       for (const item of shipment.items) {
         await applyStockMovement(
           {
@@ -254,6 +266,7 @@ export const sendShipment = async (actor, id) => {
           },
           actor,
           session,
+          { scopedTransfer: true, insufficientStockStatus: 409 },
         );
       }
 
@@ -265,13 +278,22 @@ export const sendShipment = async (actor, id) => {
           sentAt: new Date(),
         },
         session,
+        shipment.status,
       );
+
+      if (!updated) {
+        throw new AppError("The record is no longer prepared.", 409, "INVALID_STATUS");
+      }
     });
 
     await recordAuditLog(actor, {
       action: AUDIT_ACTIONS.SHIPMENT_SEND,
       entityType: "Shipment",
       entityId: String(id),
+      locations: [
+        { type: updated.sourceType, id: updated.sourceId },
+        { type: updated.destinationType, id: updated.destinationId },
+      ],
     });
 
     await notifyShipmentUpdate({
@@ -295,86 +317,41 @@ export const sendShipment = async (actor, id) => {
 };
 
 export const receiveShipment = async (actor, id, payload) => {
-  const shipment = await getShipmentOrThrow(id);
-
-  if (
-    !canAccessLocation(
-      actor,
-      shipment.destinationType,
-      String(shipment.destinationId),
-    )
-  ) {
-    throw new AppError("You cannot receive this shipment.", 403, "FORBIDDEN");
-  }
-
-  if (
-    shipment.status !== SHIPMENT_STATUSES.SENT &&
-    shipment.status !== SHIPMENT_STATUSES.PARTIALLY_RECEIVED
-  ) {
-    throw new AppError(
-      "Only sent or partially received shipments can be received.",
-      400,
-      "INVALID_STATUS",
-    );
-  }
-
-  const shipmentItemMap = new Map(
-    shipment.items.map((item) => [
-      `${String(item.drugId)}:${String(item.batchId)}`,
-      item,
-    ]),
-  );
-
-  const receiveMap = new Map(
-    payload.items.map((item) => [
-      `${String(item.drugId)}:${String(item.batchId)}`,
-      item.receivedQuantity,
-    ]),
-  );
-
-  if (receiveMap.size !== shipmentItemMap.size) {
-    throw new AppError(
-      "Received items must match all shipment items.",
-      400,
-      "ITEM_MISMATCH",
-    );
-  }
-
-  const updatedItems = shipment.items.map((item) => {
-    const key = `${String(item.drugId)}:${String(item.batchId)}`;
-    const receivedQuantity = receiveMap.get(key);
-
-    if (receivedQuantity === undefined) {
-      throw new AppError("Missing received quantity for a shipment item.", 400, "ITEM_MISMATCH");
-    }
-
-    if (receivedQuantity > item.sentQuantity) {
-      throw new AppError(
-        "Received quantity cannot exceed sent quantity.",
-        400,
-        "INVALID_RECEIVED_QUANTITY",
-      );
-    }
-
-    return {
-      drugId: item.drugId,
-      batchId: item.batchId,
-      sentQuantity: item.sentQuantity,
-      receivedQuantity,
-      shortageQuantity: item.sentQuantity - receivedQuantity,
-    };
-  });
-
-  const movementType = getReceiveMovementType(shipment);
-  const reference = `shipment:${String(shipment._id)}`;
   const session = await mongoose.startSession();
 
   try {
     let updated;
 
     await session.withTransaction(async () => {
-      for (const item of updatedItems) {
-        if (item.receivedQuantity <= 0) {
+      const shipment = await getShipmentOrThrow(id, session);
+
+      if (
+        !canAccessLocation(
+          actor,
+          shipment.destinationType,
+          String(shipment.destinationId),
+        )
+      ) {
+        throw new AppError("You cannot receive this shipment.", 403, "FORBIDDEN");
+      }
+
+      if (
+        shipment.status !== SHIPMENT_STATUSES.SENT &&
+        shipment.status !== SHIPMENT_STATUSES.PARTIALLY_RECEIVED
+      ) {
+        throw new AppError(
+          "Only sent or partially received shipments can be received.",
+          409,
+          "INVALID_STATUS",
+        );
+      }
+
+      const movementType = getReceiveMovementType(shipment);
+      const reference = `shipment:${String(shipment._id)}`;
+      const receipt = planTransferReceipt(shipment.items, payload.items);
+
+      for (const { item, quantity } of receipt) {
+        if (quantity === 0) {
           continue;
         }
 
@@ -384,7 +361,7 @@ export const receiveShipment = async (actor, id, payload) => {
             direction: MOVEMENT_DIRECTIONS.IN,
             drugId: String(item.drugId),
             batchId: String(item.batchId),
-            quantity: item.receivedQuantity,
+            quantity,
             locationType: shipment.destinationType,
             locationId: String(shipment.destinationId),
             counterpartyLocationType: shipment.sourceType,
@@ -393,9 +370,11 @@ export const receiveShipment = async (actor, id, payload) => {
           },
           actor,
           session,
+          { scopedTransfer: true },
         );
       }
 
+      const updatedItems = receipt.map(({ item }) => item);
       const fullyReceived = updatedItems.every(
         (item) => item.receivedQuantity === item.sentQuantity,
       );
@@ -411,13 +390,22 @@ export const receiveShipment = async (actor, id, payload) => {
           receivedAt: new Date(),
         },
         session,
+        shipment.status,
       );
+
+      if (!updated) {
+        throw new AppError("The record is no longer available for receipt.", 409, "INVALID_STATUS");
+      }
     });
 
     await recordAuditLog(actor, {
       action: AUDIT_ACTIONS.SHIPMENT_RECEIVE,
       entityType: "Shipment",
       entityId: String(id),
+      locations: [
+        { type: updated.sourceType, id: updated.sourceId },
+        { type: updated.destinationType, id: updated.destinationId },
+      ],
     });
 
     await notifyShipmentUpdate({

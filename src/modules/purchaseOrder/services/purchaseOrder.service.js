@@ -34,6 +34,7 @@ export const buildPurchaseOrderScopeFilter = (actor) => {
 export const createPurchaseOrderFromRequest = async (request, actor, session) => {
   const existing = await purchaseOrderRepository.findPurchaseOrderByRequestId(
     request._id,
+    session,
   );
 
   if (existing) {
@@ -98,8 +99,8 @@ export const listPurchaseOrders = async (
   return { items: items.map(toPublic), page, limit, total };
 };
 
-export const getPurchaseOrderOrThrow = async (id) => {
-  const order = await purchaseOrderRepository.findPurchaseOrderById(id);
+export const getPurchaseOrderOrThrow = async (id, session) => {
+  const order = await purchaseOrderRepository.findPurchaseOrderById(id, session);
 
   if (!order) {
     throw new AppError("Purchase order was not found.", 404, "PURCHASE_ORDER_NOT_FOUND");
@@ -150,9 +151,16 @@ export const updateOrderAfterReceipt = async (order, receiptItems, session) => {
     status = PURCHASE_ORDER_STATUSES.PARTIALLY_RECEIVED;
   }
 
-  return purchaseOrderRepository.updatePurchaseOrderById(
+  const updated = await purchaseOrderRepository.updatePurchaseOrderById(
     order._id,
     { items: updatedItems, status },
     session,
+    order.status,
   );
+
+  if (!updated) {
+    throw new AppError("Purchase order is no longer open for receiving.", 409, "INVALID_ORDER_STATUS");
+  }
+
+  return updated;
 };

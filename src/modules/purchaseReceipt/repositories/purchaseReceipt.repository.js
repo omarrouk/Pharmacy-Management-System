@@ -10,8 +10,8 @@ export const createPurchaseReceipt = (data, session) => {
 
 export const findPurchaseReceiptById = (id) => PurchaseReceipt.findById(id);
 
-export const findPurchaseReceiptByInvoiceNumber = (invoiceNumber) =>
-  PurchaseReceipt.findOne({ invoiceNumber });
+export const findPurchaseReceiptByInvoiceNumber = (invoiceNumber, session) =>
+  PurchaseReceipt.findOne({ invoiceNumber }, null, { session });
 
 export const listPurchaseReceipts = ({
   filter = {},
